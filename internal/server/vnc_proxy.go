@@ -94,15 +94,16 @@ func (s *Server) handleVNCWebSocket(w http.ResponseWriter, r *http.Request) {
 		// SameOriginWebSocket was enforced explicitly above so PublicURL behind proxies works cleanly.
 		CheckOrigin: func(*http.Request) bool { return true },
 	}
+	// Mark VNC active before flushing HTTP 101 so capture pauses before the client sees the upgraded socket.
+	if s.scheduler != nil {
+		s.scheduler.VNCConnected()
+		defer s.scheduler.VNCDisconnected()
+	}
+
 	clientConn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
 		_ = upstreamConn.Close()
 		return
-	}
-
-	if s.scheduler != nil {
-		s.scheduler.VNCConnected()
-		defer s.scheduler.VNCDisconnected()
 	}
 
 	clientSafe := newSafeWS(clientConn)
