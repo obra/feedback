@@ -103,6 +103,16 @@ func TestXMetadataAndTargetURLs(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "profile reserved handle home",
+			src:     model.Source{Kind: model.KindProfile, Target: "@home"},
+			wantErr: true,
+		},
+		{
+			name:    "profile reserved handle notifications url",
+			src:     model.Source{Kind: model.KindProfile, Target: "https://x.com/notifications"},
+			wantErr: true,
+		},
+		{
 			name:    "search default live",
 			src:     model.Source{Kind: model.KindSearch, Target: "sqlite wal"},
 			wantURL: "https://x.com/search?q=sqlite+wal&src=typed_query&f=live",
@@ -181,6 +191,8 @@ func TestXMatchResponse(t *testing.T) {
 		{"https://x.com/i/api/graphql/abc123/HomeLatestTimeline", "application/json", 429, false},
 		{"https://x.com/i/api/graphql/abc123/Viewer", "application/json", 200, false},
 		{"https://evil.example/i/api/graphql/abc123/HomeLatestTimeline", "application/json", 200, false},
+		{"ftp://x.com/i/api/graphql/abc123/HomeLatestTimeline", "application/json", 200, false},
+		{"javascript://x.com/i/api/graphql/abc123/HomeLatestTimeline", "application/json", 200, false},
 	}
 
 	for _, tc := range tests {
@@ -378,6 +390,53 @@ func TestXParseResponseNotificationsV2AndRateLimit(t *testing.T) {
 		t.Fatalf("tombstone parse = (%+v, %v), want empty no-challenge", tombRes, err)
 	}
 
+	cyclicV2 := []byte(`{
+		"globalObjects": {
+			"users": {
+				"1": {"id_str": "1", "screen_name": "alice", "name": "Alice"}
+			},
+			"tweets": {
+				"901": {"id_str": "901", "user_id_str": "1", "full_text": "RT A", "retweeted_status_id_str": "902"},
+				"902": {"id_str": "902", "user_id_str": "1", "full_text": "RT B", "retweeted_status_id_str": "901"},
+				"903": {"id_str": "903", "user_id_str": "1", "full_text": "Quote A", "quoted_status_id_str": "904", "created_at": "Tue Dec 08 18:15:00 +0000 2026"},
+				"904": {"id_str": "904", "user_id_str": "1", "full_text": "Quote B", "quoted_status_id_str": "903", "created_at": "Tue Dec 08 18:16:00 +0000 2026"}
+			}
+		},
+		"timeline": {
+			"instructions": [{"addEntries": {"entries": [
+				{"content": {"item": {"content": {"tweet": {"id": "901"}}}}},
+				{"content": {"item": {"content": {"tweet": {"id": "903"}}}}}
+			]}}]
+		}
+	}`)
+	cyclicRes, err := a.ParseResponse(src, "https://x.com/i/api/2/notifications/all.json", cyclicV2)
+	if err != nil {
+		t.Fatalf("ParseResponse(cyclic v2) unexpected error: %v", err)
+	}
+	if len(cyclicRes.Posts) == 0 {
+		t.Errorf("expected cyclic quote tweets 903/904 to still parse cleanly without overflow")
+	}
+
+	arrayWrapped := []byte(`[{
+		"data": {
+			"tweetResult": {
+				"result": {
+					"__typename": "Tweet",
+					"rest_id": "1899999",
+					"core": {"user_results": {"result": {"legacy": {"screen_name": "arr_user", "name": "Arr User"}}}},
+					"legacy": {"id_str": "1899999", "full_text": "Array wrapped GraphQL response", "created_at": "Tue Dec 08 22:00:00 +0000 2026"}
+				}
+			}
+		}
+	}]`)
+	arrRes, err := a.ParseResponse(src, "https://x.com/i/api/graphql/xyz/TweetDetail", arrayWrapped)
+	if err != nil {
+		t.Fatalf("ParseResponse(array wrapped) unexpected error: %v", err)
+	}
+	if len(arrRes.Posts) != 1 || arrRes.Posts[0].RemoteID != "1899999" {
+		t.Fatalf("array wrapped posts = %+v", arrRes.Posts)
+	}
+
 	if _, err := a.ParseResponse(src, "https://x.com/i/api/graphql/xyz/HomeLatestTimeline", []byte("{not json")); err == nil {
 		t.Fatalf("expected error on malformed JSON")
 	}
@@ -395,11 +454,14 @@ func TestXDetectChallengeAndDOMFallback(t *testing.T) {
 		{"login flow url", "https://x.com/i/flow/login?redirect_after_login=%2Fhome", "X", "", adapters.ChallengeLogin},
 		{"account access url", "https://x.com/account/access", "Help", "", adapters.ChallengeLogin},
 		{"login path", "https://x.com/login", "Login", "", adapters.ChallengeLogin},
+		{"login subpath", "https://x.com/login/error", "X", "", adapters.ChallengeLogin},
 		{"sign in text", "https://x.com/home", "Sign in to X / X", "Don't miss what's happening", adapters.ChallengeLogin},
-		{"something went wrong", "https://x.com/home", "X", "Something went wrong. Try reloading.", adapters.ChallengeLogin},
+		{"something went wrong interstitial", "https://x.com/home", "X", "Something went wrong. Try reloading.", adapters.ChallengeLogin},
 		{"arkose captcha", "https://x.com/account/access", "Verify", "Please complete Arkose Labs captcha verification", adapters.ChallengeLogin},
 		{"rate limit", "https://x.com/home", "X", "Rate limit exceeded. Please wait.", adapters.ChallengeRateLimited},
 		{"normal home", "https://x.com/home", "Home / X", "Following For you Alice Developer posted 5m ago", adapters.ChallengeNone},
+		{"normal timeline false positive guard short", "https://x.com/home", "Home / X", "Great design in this reader; API rate limit exceeded; captcha; something went wrong", adapters.ChallengeNone},
+		{"normal timeline false positive guard long", "https://x.com/home", "Home / X", strings.Repeat("Timeline post discussion. ", 30) + "Something went wrong. Try reloading. Rate limit exceeded. Please wait.", adapters.ChallengeNone},
 	}
 
 	for _, tc := range cases {
@@ -413,6 +475,8 @@ func TestXDetectChallengeAndDOMFallback(t *testing.T) {
 
 	if js := a.DOMFallbackJS(model.Source{Kind: model.KindFollowing}); !strings.Contains(js, `article[data-testid="tweet"]`) {
 		t.Fatalf("DOMFallbackJS missing tweet selector: %s", js)
+	} else if !strings.Contains(js, `x\.com|twitter\.com`) {
+		t.Fatalf("DOMFallbackJS must support absolute https://x.com/.../status/... links: %s", js)
 	}
 
 	rawDOM := readFixture(t, "dom_fallback.json")

@@ -81,6 +81,21 @@ func TestThreadsMetadataAndTargetURLs(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "profile single dot",
+			src:     model.Source{Kind: model.KindProfile, Target: "."},
+			wantErr: true,
+		},
+		{
+			name:    "profile double dot",
+			src:     model.Source{Kind: model.KindProfile, Target: ".."},
+			wantErr: true,
+		},
+		{
+			name:    "profile url double dot",
+			src:     model.Source{Kind: model.KindProfile, Target: "https://www.threads.com/@.."},
+			wantErr: true,
+		},
+		{
 			name:    "search default",
 			src:     model.Source{Kind: model.KindSearch, Target: "atom feed"},
 			wantURL: "https://www.threads.com/search?q=atom+feed&serp_type=default",
@@ -140,6 +155,7 @@ func TestThreadsMatchResponse(t *testing.T) {
 		{"https://www.threads.com/graphql/query", "application/json", 401, false},
 		{"https://www.threads.com/following", "text/html", 200, false},
 		{"https://evil.example/graphql/query", "application/json", 200, false},
+		{"ftp://www.threads.com/graphql/query", "application/json", 200, false},
 	}
 
 	for _, tc := range tests {
@@ -285,6 +301,33 @@ func TestThreadsParseSSRBlob(t *testing.T) {
 		t.Fatalf("Challenge = %q, want %q", loginRes.Challenge, adapters.ChallengeLogin)
 	}
 
+	// Subsequent non-repost item after a reposted parsed[0] must not be linked as a reply to the repost.
+	repostFirst := []byte(`{"thread_items":[
+		{"post":{"pk":"200","code":"R1","taken_at":1765225000,"user":{"username":"reposter"},"caption":null,"text_post_app_info":{"share_info":{"reposted_post":{"pk":"199","code":"Orig1","taken_at":1765224000,"user":{"username":"orig"},"caption":{"text":"Original"}}}}}},
+		{"post":{"pk":"201","code":"N1","taken_at":1765225100,"user":{"username":"alice"},"caption":{"text":"Standalone follow-up"}}}
+	]}`)
+	rfRes, err := a.ParseResponse(src, "https://www.threads.com/graphql/query", repostFirst)
+	if err != nil || len(rfRes.Posts) != 2 {
+		t.Fatalf("repost-first thread_items = (%+v, %v)", rfRes, err)
+	}
+	if rfRes.Posts[1].InReplyToID != "" || rfRes.Posts[1].IsReply || rfRes.Posts[1].ThreadRootRemoteID != "" || rfRes.Posts[1].ConversationID == "199" {
+		t.Errorf("non-repost item wrongly linked under reposted parsed[0]: %+v", rfRes.Posts[1])
+	}
+
+	// Deeply nested quoted_post chain (30 levels) must stop at depth 1 cleanly.
+	nested := `{"pk":"999","code":"DeepEnd","taken_at":1765225000,"user":{"username":"u_deep"},"caption":{"text":"leaf"}}`
+	for i := 30; i >= 1; i-- {
+		nested = `{"pk":"` + string(rune('a'+(i%26))) + `","code":"C` + string(rune('a'+(i%26))) + `","taken_at":1765225000,"user":{"username":"user"},"caption":{"text":"layer"},"text_post_app_info":{"share_info":{"quoted_post":` + nested + `}}}`
+	}
+	deepPayload := []byte(`{"thread_items":[{"post":{"pk":"1000","code":"Top","taken_at":1765226000,"user":{"username":"top_user"},"caption":{"text":"top"},"text_post_app_info":{"share_info":{"quoted_post":` + nested + `}}}}]}`)
+	deepRes, err := a.ParseResponse(src, "https://www.threads.com/graphql/query", deepPayload)
+	if err != nil || len(deepRes.Posts) != 1 {
+		t.Fatalf("deep quote parse = (%+v, %v)", deepRes, err)
+	}
+	if deepRes.Posts[0].QuotedPost == nil || deepRes.Posts[0].QuotedPost.AuthorHandle != "user" {
+		t.Errorf("deep QuotedPost = %+v", deepRes.Posts[0].QuotedPost)
+	}
+
 	if _, err := a.ParseResponse(src, "https://www.threads.com/graphql/query", []byte("{bad")); err == nil {
 		t.Fatalf("expected error on malformed threads JSON")
 	}
@@ -300,12 +343,16 @@ func TestThreadsDetectChallengeAndDOMFallback(t *testing.T) {
 		want  adapters.ChallengeKind
 	}{
 		{"login path", "https://www.threads.com/login", "Threads", "", adapters.ChallengeLogin},
+		{"login subpath", "https://www.threads.com/login/oauth", "Threads", "", adapters.ChallengeLogin},
 		{"accounts login", "https://www.threads.com/accounts/login/?next=%2Ffollowing", "Login", "", adapters.ChallengeLogin},
 		{"challenge path", "https://www.threads.com/challenge/123/", "Challenge", "", adapters.ChallengeLogin},
 		{"log in title", "https://www.threads.com/following", "Log in to Threads", "", adapters.ChallengeLogin},
+		{"log in bullet title", "https://www.threads.com/following", "Log in • Threads", "", adapters.ChallengeLogin},
 		{"something went wrong", "https://www.threads.com/", "Threads", "Something went wrong, please try again.", adapters.ChallengeLogin},
 		{"rate limit", "https://www.threads.com/", "Threads", "Please wait a few minutes before you try again.", adapters.ChallengeRateLimited},
 		{"normal page", "https://www.threads.com/following", "Following on Threads", "Maya Threads posted 2h ago", adapters.ChallengeNone},
+		{"normal timeline false positive guard short", "https://www.threads.com/following", "Following on Threads", "Great design in this reader; API rate limit exceeded; captcha; something went wrong", adapters.ChallengeNone},
+		{"normal timeline false positive guard long", "https://www.threads.com/following", "Following on Threads", strings.Repeat("Normal Threads feed item. ", 30) + "Please wait a few minutes before you try again.", adapters.ChallengeNone},
 	}
 
 	for _, tc := range cases {

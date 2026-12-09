@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -163,8 +164,49 @@ func NewSafeHTTPClient(timeout time.Duration) *http.Client {
 			if len(via) > 5 {
 				return errors.New("stopped after 5 redirects")
 			}
-			return validateRequestTarget(req)
+			if err := validateRequestTarget(req); err != nil {
+				return err
+			}
+			StripRedirectCredentials(req, via)
+			return nil
 		},
+	}
+}
+
+// StripRedirectCredentials deletes Cookie and Authorization headers from req
+// whenever the redirect target differs from the initial request (via[0]) in
+// scheme, lowercased hostname, or effective port (80 for http, 443 for https).
+func StripRedirectCredentials(req *http.Request, via []*http.Request) {
+	if req == nil || req.URL == nil || len(via) == 0 || via[0] == nil || via[0].URL == nil {
+		return
+	}
+	if !sameOriginURL(via[0].URL, req.URL) {
+		req.Header.Del("Cookie")
+		req.Header.Del("Authorization")
+	}
+}
+
+func sameOriginURL(a, b *url.URL) bool {
+	if !strings.EqualFold(a.Scheme, b.Scheme) {
+		return false
+	}
+	if !strings.EqualFold(a.Hostname(), b.Hostname()) {
+		return false
+	}
+	return effectivePort(a) == effectivePort(b)
+}
+
+func effectivePort(u *url.URL) string {
+	if p := u.Port(); p != "" {
+		return p
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return "443"
+	case "http":
+		return "80"
+	default:
+		return ""
 	}
 }
 

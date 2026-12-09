@@ -33,6 +33,8 @@ var allowedExtensions = map[string]bool{
 	"avif": true,
 }
 
+var allowedExtList = []string{"jpg", "png", "webp", "gif", "avif"}
+
 // Cache downloads, validates, content-addresses, and LRU-prunes social media assets.
 type Cache struct {
 	store    *db.Store
@@ -46,6 +48,20 @@ type Cache struct {
 func NewCache(store *db.Store, dir string, maxBytes int64, client *http.Client) *Cache {
 	if client == nil {
 		client = enrich.NewSafeHTTPClient(15 * time.Second)
+	} else {
+		cloned := *client
+		origCheck := cloned.CheckRedirect
+		cloned.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			enrich.StripRedirectCredentials(req, via)
+			if origCheck != nil {
+				return origCheck(req, via)
+			}
+			if len(via) >= 10 {
+				return errors.New("stopped after 10 redirects")
+			}
+			return nil
+		}
+		client = &cloned
 	}
 	absDir := dir
 	if dir != "" {
@@ -132,6 +148,9 @@ func (c *Cache) OpenAsset(ctx context.Context, sha256Hex string) (*model.MediaAs
 	if !isValidSHA256Hex(sha256Hex) {
 		return nil, "", fmt.Errorf("invalid media sha256 %q", sha256Hex)
 	}
+	if c.dir == "" {
+		return nil, "", errors.New("media cache directory is empty")
+	}
 	if c.store == nil {
 		return nil, "", errors.New("media store is nil")
 	}
@@ -165,6 +184,9 @@ func (c *Cache) OpenAsset(ctx context.Context, sha256Hex string) (*model.MediaAs
 // Prune removes least-recently-used assets from SQLite and disk until total
 // cached bytes are at or below maxBytes.
 func (c *Cache) Prune(ctx context.Context) (int, error) {
+	if c.dir == "" {
+		return 0, errors.New("media cache directory is empty")
+	}
 	if c.store == nil || c.maxBytes < 0 {
 		return 0, nil
 	}
@@ -177,12 +199,8 @@ func (c *Cache) Prune(ctx context.Context) (int, error) {
 		if !isSafeCacheName(sha) {
 			continue
 		}
-		pattern := filepath.Join(c.dir, sha[:2], sha+".*")
-		matches, err := filepath.Glob(pattern)
-		if err != nil {
-			return len(deleted), fmt.Errorf("glob media %s: %w", sha, err)
-		}
-		for _, m := range matches {
+		for _, ext := range allowedExtList {
+			m := c.assetPath(sha, ext)
 			if err := os.Remove(m); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return len(deleted), fmt.Errorf("remove pruned media %q: %w", m, err)
 			}

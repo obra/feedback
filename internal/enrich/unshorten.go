@@ -174,7 +174,7 @@ func (u *Unshortener) Resolve(ctx context.Context, rawURL string) string {
 		resolved = cleaned
 	}
 
-	if u.store != nil && (statusCode < 500 || resolved != cleaned) {
+	if u.store != nil && shouldCacheResolvedStatus(statusCode, resolved, cleaned) {
 		_ = u.store.SaveResolvedURL(ctx, model.ResolvedURL{
 			ShortURL:    cleaned,
 			ResolvedURL: resolved,
@@ -184,6 +184,15 @@ func (u *Unshortener) Resolve(ctx context.Context, rawURL string) string {
 	}
 
 	return resolved
+}
+
+func shouldCacheResolvedStatus(statusCode int, resolved, cleaned string) bool {
+	if resolved != cleaned {
+		return true
+	}
+	return (statusCode >= 200 && statusCode < 400) ||
+		statusCode == http.StatusNotFound ||
+		statusCode == http.StatusGone
 }
 
 func (u *Unshortener) fetchCanonical(ctx context.Context, method, target string) (string, int, bool) {

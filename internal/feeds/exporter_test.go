@@ -132,6 +132,8 @@ func TestRenderAtomAndJSONFeedRichnessAndXSSSafety(t *testing.T) {
 					Permalink:    "https://x.com/bob/status/900",
 					OutboundURLs: []model.OutboundURL{
 						{ResolvedURL: "https://quoted.example/paper", Title: "Paper"},
+						{RawURL: "https://quoted.example/raw-only", Title: "Raw Only"},
+						{RawURL: "javascript:alert(1)", Title: "Bad Quoted Raw"},
 					},
 					Media: []model.MediaRef{
 						{
@@ -366,6 +368,14 @@ func TestRenderAtomAndJSONFeedRichnessAndXSSSafety(t *testing.T) {
 	if qp, ok := fb["quoted_post"].(map[string]any); ok {
 		if aurl, _ := qp["author_url"].(string); aurl != "" {
 			t.Errorf("expected unsafe quoted author_url stripped from _feedback, got %q", aurl)
+		}
+		qLinks, _ := qp["outbound_urls"].([]any)
+		if len(qLinks) != 2 {
+			t.Fatalf("expected 2 safe quoted outbound_urls (including raw-only fallback), got %d: %#v", len(qLinks), qp["outbound_urls"])
+		}
+		second, _ := qLinks[1].(map[string]any)
+		if second["raw_url"] != "https://quoted.example/raw-only" {
+			t.Errorf("expected raw-only quoted link preserved in _feedback, got %#v", second)
 		}
 	}
 	if strings.Contains(string(jsonBytes), "javascript:") {

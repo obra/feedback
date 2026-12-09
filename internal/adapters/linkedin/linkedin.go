@@ -86,6 +86,10 @@ func (a *Adapter) MatchResponse(reqURL, mimeType string, status int) bool {
 	if err != nil {
 		return false
 	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
 	if !isLinkedInHost(u.Hostname()) {
 		return false
 	}
@@ -154,7 +158,26 @@ func (a *Adapter) ParseResponse(src model.Source, reqURL string, body []byte) (a
 	}
 	collectInlineUpdates(root["data"], &candidates)
 
-	if len(candidates) == 0 {
+	var posts []model.CapturedPost
+	seenPostID := make(map[string]struct{})
+	now := time.Now().UTC()
+	collectPosts := func(items []map[string]any) {
+		for _, cand := range items {
+			p, ok := parseUpdate(cand, urnMap, now, map[string]bool{})
+			if !ok || p.RemoteID == "" {
+				continue
+			}
+			if _, dup := seenPostID[p.RemoteID]; dup {
+				continue
+			}
+			seenPostID[p.RemoteID] = struct{}{}
+			posts = append(posts, p)
+		}
+	}
+	collectPosts(candidates)
+
+	if len(posts) == 0 {
+		var fallback []map[string]any
 		for _, item := range included {
 			m := asMap(item)
 			if m == nil || !looksLikeUpdate(m) {
@@ -167,24 +190,9 @@ func (a *Adapter) ParseResponse(src model.Source, reqURL string, body []byte) (a
 			if urn != "" {
 				seenEntityURNs[urn] = true
 			}
-			candidates = append(candidates, m)
+			fallback = append(fallback, m)
 		}
-	}
-
-	var posts []model.CapturedPost
-	seenPostID := make(map[string]struct{})
-	now := time.Now().UTC()
-
-	for _, cand := range candidates {
-		p, ok := parseUpdate(cand, urnMap, now, map[string]bool{})
-		if !ok || p.RemoteID == "" {
-			continue
-		}
-		if _, dup := seenPostID[p.RemoteID]; dup {
-			continue
-		}
-		seenPostID[p.RemoteID] = struct{}{}
-		posts = append(posts, p)
+		collectPosts(fallback)
 	}
 
 	if len(posts) == 0 {
@@ -204,28 +212,52 @@ func (a *Adapter) ParseSSRBlob(src model.Source, blob []byte) (adapters.ParseRes
 }
 
 func (a *Adapter) DetectChallenge(pageURL, title, bodySnippet string) (adapters.ChallengeKind, string) {
-	lowURL := strings.ToLower(pageURL)
-	combined := strings.ToLower(title + "\n" + bodySnippet)
+	u, err := url.Parse(pageURL)
+	if err == nil {
+		p := strings.TrimSuffix(strings.ToLower(u.Path), "/")
+		if hasPathPrefix(p, "/login") ||
+			hasPathPrefix(p, "/uas/login") ||
+			hasPathPrefix(p, "/authwall") ||
+			hasPathPrefix(p, "/checkpoint") {
+			return adapters.ChallengeLogin, "linkedin login or checkpoint redirect: " + pageURL
+		}
+	} else {
+		lowURL := strings.ToLower(pageURL)
+		if strings.Contains(lowURL, "/checkpoint/") ||
+			strings.Contains(lowURL, "/uas/login") ||
+			strings.Contains(lowURL, "/authwall") {
+			return adapters.ChallengeLogin, "linkedin login or checkpoint redirect: " + pageURL
+		}
+	}
 
-	if strings.Contains(combined, "too many requests") ||
-		strings.Contains(combined, "rate limit") {
+	normTitle := strings.TrimSpace(strings.ToLower(title))
+	if normTitle == "too many requests" || strings.HasPrefix(normTitle, "rate limit exceeded") {
 		return adapters.ChallengeRateLimited, "linkedin rate limit detected"
 	}
-
-	if strings.Contains(lowURL, "/checkpoint/") ||
-		strings.Contains(lowURL, "/uas/login") ||
-		strings.Contains(lowURL, "/authwall") ||
-		isLoginPath(lowURL) {
-		return adapters.ChallengeLogin, "linkedin login or checkpoint redirect: " + pageURL
+	if normTitle == "sign in" ||
+		strings.HasPrefix(normTitle, "sign in |") ||
+		strings.HasPrefix(normTitle, "sign in to linkedin") ||
+		strings.Contains(normTitle, "linkedin login") ||
+		strings.HasPrefix(normTitle, "security verification") ||
+		normTitle == "authwall" {
+		return adapters.ChallengeLogin, "linkedin challenge title detected: " + title
 	}
 
-	for _, phrase := range []string{
-		"sign in",
-		"security verification",
-		"let's do a quick security check",
-	} {
-		if strings.Contains(combined, phrase) {
-			return adapters.ChallengeLogin, "linkedin challenge detected: " + phrase
+	trimmedBody := strings.TrimSpace(bodySnippet)
+	if len(trimmedBody) > 0 && len(trimmedBody) < 600 {
+		normBody := strings.ToLower(trimmedBody)
+		if strings.Contains(normBody, "http 429 too many requests") ||
+			strings.HasPrefix(normBody, "too many requests") ||
+			strings.Contains(normBody, "you have exceeded the maximum number of requests") ||
+			strings.Contains(normBody, "sorry, you are rate limited") {
+			return adapters.ChallengeRateLimited, "linkedin rate limit detected"
+		}
+		if strings.Contains(normBody, "let's do a quick security check") ||
+			strings.Contains(normBody, "please complete a security verification") ||
+			strings.HasPrefix(normBody, "security verification") ||
+			strings.HasPrefix(normBody, "sign in to view") ||
+			strings.HasPrefix(normBody, "sign in to linkedin") {
+			return adapters.ChallengeLogin, "linkedin challenge interstitial detected"
 		}
 	}
 
@@ -371,7 +403,7 @@ func parseProfileTarget(target string) (string, error) {
 		parts := strings.Split(strings.Trim(u.Path, "/"), "/")
 		if len(parts) >= 2 && (parts[0] == "in" || parts[0] == "company") {
 			slug := parts[1]
-			if !validSlugRe.MatchString(slug) {
+			if !isValidSlug(slug) {
 				return "", fmt.Errorf("invalid linkedin slug %q", slug)
 			}
 			if parts[0] == "company" {
@@ -385,23 +417,27 @@ func parseProfileTarget(target string) (string, error) {
 	t = strings.Trim(t, "/")
 	if strings.HasPrefix(t, "company/") {
 		slug := strings.SplitN(strings.TrimPrefix(t, "company/"), "/", 2)[0]
-		if !validSlugRe.MatchString(slug) {
+		if !isValidSlug(slug) {
 			return "", fmt.Errorf("invalid linkedin company slug %q", slug)
 		}
 		return "https://www.linkedin.com/company/" + slug + "/posts/", nil
 	}
 	if strings.HasPrefix(t, "in/") {
 		slug := strings.SplitN(strings.TrimPrefix(t, "in/"), "/", 2)[0]
-		if !validSlugRe.MatchString(slug) {
+		if !isValidSlug(slug) {
 			return "", fmt.Errorf("invalid linkedin profile slug %q", slug)
 		}
 		return "https://www.linkedin.com/in/" + slug + "/recent-activity/all/", nil
 	}
 	t = strings.TrimPrefix(t, "@")
-	if !validSlugRe.MatchString(t) {
+	if !isValidSlug(t) {
 		return "", fmt.Errorf("invalid linkedin profile slug %q", target)
 	}
 	return "https://www.linkedin.com/in/" + t + "/recent-activity/all/", nil
+}
+
+func isValidSlug(slug string) bool {
+	return slug != "." && slug != ".." && validSlugRe.MatchString(slug)
 }
 
 func isLinkedInHost(host string) bool {
@@ -409,13 +445,8 @@ func isLinkedInHost(host string) bool {
 	return h == "linkedin.com" || strings.HasSuffix(h, ".linkedin.com")
 }
 
-func isLoginPath(lowURL string) bool {
-	u, err := url.Parse(lowURL)
-	if err != nil {
-		return false
-	}
-	p := strings.TrimSuffix(strings.ToLower(u.Path), "/")
-	return p == "/login"
+func hasPathPrefix(path, prefix string) bool {
+	return path == prefix || strings.HasPrefix(path, prefix+"/")
 }
 
 func collectElementURNs(v any, out *[]string) {

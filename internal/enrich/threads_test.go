@@ -245,4 +245,32 @@ func TestBuildFeedEntriesThreadUnrollingAndSettleWindow(t *testing.T) {
 			t.Errorf("expected non-merged singleton entry for %s/%s, got %+v", e.Root.Platform, e.Root.RemoteID, e)
 		}
 	}
+
+	// Leading '@' on AuthorHandle or InReplyToAuthor must still group self-threads cleanly.
+	atThread := []model.Post{
+		{
+			ID:             50,
+			Platform:       model.PlatformThreads,
+			RemoteID:       "500",
+			ConversationID: "500",
+			AuthorHandle:   "@alice",
+			BodyText:       "Part 1 with @",
+			PublishedAt:    t0,
+		},
+		{
+			ID:              51,
+			Platform:        model.PlatformThreads,
+			RemoteID:        "501",
+			ConversationID:  "500",
+			InReplyToID:     "500",
+			InReplyToAuthor: "Alice",
+			AuthorHandle:    "alice",
+			BodyText:        "Part 2 without @",
+			PublishedAt:     t0.Add(time.Minute),
+		},
+	}
+	atEntries := BuildFeedEntries(atThread, now, 0)
+	if len(atEntries) != 1 || !atEntries[0].IsThread || len(atEntries[0].Parts) != 2 {
+		t.Fatalf("expected leading-@ handle self-thread to merge into 1 thread of 2 parts, got %+v", atEntries)
+	}
 }

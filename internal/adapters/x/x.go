@@ -37,6 +37,17 @@ var (
 		"SearchTimeline",
 		"TweetDetail",
 	}
+
+	reservedProfiles = map[string]bool{
+		"i":             true,
+		"home":          true,
+		"explore":       true,
+		"notifications": true,
+		"messages":      true,
+		"search":        true,
+		"settings":      true,
+		"compose":       true,
+	}
 )
 
 // Adapter implements adapters.Adapter for X (formerly Twitter).
@@ -133,6 +144,10 @@ func (a *Adapter) MatchResponse(reqURL, mimeType string, status int) bool {
 	if err != nil {
 		return false
 	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
 	if !isXHost(u.Hostname()) {
 		return false
 	}
@@ -156,8 +171,8 @@ func (a *Adapter) ParseResponse(src model.Source, reqURL string, body []byte) (a
 		return adapters.ParseResult{}, nil
 	}
 
-	var root map[string]any
-	if err := json.Unmarshal(body, &root); err != nil {
+	var rootAny any
+	if err := json.Unmarshal(body, &rootAny); err != nil {
 		return adapters.ParseResult{}, fmt.Errorf("decode x json: %w", err)
 	}
 
@@ -174,23 +189,28 @@ func (a *Adapter) ParseResponse(src model.Source, reqURL string, body []byte) (a
 		posts = append(posts, p)
 	}
 
-	if _, hasGlobal := root["globalObjects"]; hasGlobal {
-		for _, p := range parseNotificationsV2(root) {
-			addPost(p, true)
+	topMaps := collectTopMaps(rootAny)
+	for _, m := range topMaps {
+		if _, hasGlobal := m["globalObjects"]; hasGlobal {
+			for _, p := range parseNotificationsV2(m) {
+				addPost(p, true)
+			}
 		}
 	}
 
-	walkGraphQL(root, func(node map[string]any) {
+	walkGraphQL(rootAny, func(node map[string]any) {
 		p, ok := parseGraphQLTweetResult(node)
 		addPost(p, ok)
 	})
 
 	if len(posts) == 0 {
-		if kind, reason := detectJSONErrors(root); kind != adapters.ChallengeNone {
-			return adapters.ParseResult{
-				Challenge: kind,
-				Reason:    reason,
-			}, nil
+		for _, m := range topMaps {
+			if kind, reason := detectJSONErrors(m); kind != adapters.ChallengeNone {
+				return adapters.ParseResult{
+					Challenge: kind,
+					Reason:    reason,
+				}, nil
+			}
 		}
 	}
 
@@ -202,38 +222,63 @@ func (a *Adapter) ParseSSRBlob(src model.Source, blob []byte) (adapters.ParseRes
 }
 
 func (a *Adapter) DetectChallenge(pageURL, title, bodySnippet string) (adapters.ChallengeKind, string) {
-	lowURL := strings.ToLower(pageURL)
-	lowTitle := strings.ToLower(title)
-	lowBody := strings.ToLower(bodySnippet)
-	combined := lowTitle + "\n" + lowBody
+	u, err := url.Parse(pageURL)
+	if err == nil {
+		lowHost := strings.ToLower(u.Hostname())
+		p := strings.TrimSuffix(strings.ToLower(u.Path), "/")
+		if strings.Contains(lowHost, "arkoselabs") ||
+			hasPathPrefix(p, "/login") ||
+			hasPathPrefix(p, "/i/flow/login") ||
+			hasPathPrefix(p, "/account/access") ||
+			hasPathPrefix(p, "/account/login_challenge") {
+			return adapters.ChallengeLogin, "x login or access redirect: " + pageURL
+		}
+	} else {
+		lowURL := strings.ToLower(pageURL)
+		if strings.Contains(lowURL, "/i/flow/login") ||
+			strings.Contains(lowURL, "/account/access") ||
+			strings.Contains(lowURL, "/account/login_challenge") ||
+			strings.Contains(lowURL, "arkoselabs") {
+			return adapters.ChallengeLogin, "x login or access redirect: " + pageURL
+		}
+	}
 
-	if strings.Contains(combined, "rate limit exceeded") ||
-		strings.Contains(combined, "too many requests") ||
-		strings.Contains(combined, "exceeded your rate limit") {
+	normTitle := strings.TrimSpace(strings.ToLower(title))
+	if strings.HasPrefix(normTitle, "rate limit exceeded") || normTitle == "too many requests" {
 		return adapters.ChallengeRateLimited, "x rate limit exceeded"
 	}
-
-	if strings.Contains(lowURL, "/i/flow/login") ||
-		strings.Contains(lowURL, "/account/access") ||
-		strings.Contains(lowURL, "/account/login_challenge") ||
-		strings.Contains(lowURL, "arkoselabs") ||
-		isLoginPath(lowURL) {
-		return adapters.ChallengeLogin, "x login or access redirect: " + pageURL
+	if strings.HasPrefix(normTitle, "sign in to x") ||
+		strings.HasPrefix(normTitle, "log in to x") ||
+		normTitle == "something went wrong" ||
+		normTitle == "verify your identity" ||
+		normTitle == "unlock your account" ||
+		normTitle == "account locked" {
+		return adapters.ChallengeLogin, "x challenge title detected: " + title
 	}
 
-	loginPhrases := []string{
-		"sign in to x",
-		"log in to x",
-		"something went wrong",
-		"arkose",
-		"captcha",
-		"verify your identity",
-		"your account has been locked",
-		"unlock your account",
-	}
-	for _, phrase := range loginPhrases {
-		if strings.Contains(combined, phrase) {
-			return adapters.ChallengeLogin, "x challenge detected: " + phrase
+	trimmedBody := strings.TrimSpace(bodySnippet)
+	if len(trimmedBody) > 0 && len(trimmedBody) < 600 {
+		normBody := strings.ToLower(trimmedBody)
+		if strings.HasPrefix(normBody, "rate limit exceeded") ||
+			strings.Contains(normBody, "sorry, you are rate limited") ||
+			strings.Contains(normBody, "you have exceeded your rate limit") ||
+			strings.Contains(normBody, "rate limit exceeded. please wait") {
+			return adapters.ChallengeRateLimited, "x rate limit exceeded"
+		}
+		for _, phrase := range []string{
+			"something went wrong. try reloading",
+			"enter your phone number or email",
+			"enter your phone, email, or username",
+			"your account has been locked",
+			"complete this puzzle to verify",
+			"arkoselabs",
+		} {
+			if strings.Contains(normBody, phrase) {
+				return adapters.ChallengeLogin, "x challenge detected: " + phrase
+			}
+		}
+		if strings.HasPrefix(normBody, "sign in to x") || strings.HasPrefix(normBody, "log in to x") {
+			return adapters.ChallengeLogin, "x login interstitial detected"
 		}
 	}
 
@@ -250,7 +295,7 @@ func (a *Adapter) DOMFallbackJS(src model.Source) string {
     let authorHandle = "";
     for (const a of art.querySelectorAll('a[href*="/status/"]')) {
       const href = a.getAttribute("href") || "";
-      const m = href.match(/^\/([^/]+)\/status\/(\d+)/);
+      const m = href.match(/^(?:https?:\/\/(?:www\.|mobile\.)?(?:x\.com|twitter\.com))?\/([^/]+)\/status\/(\d+)(?:$|[/?#])/i);
       if (m) {
         authorHandle = m[1];
         remoteId = m[2];
@@ -415,7 +460,7 @@ func parseProfileHandle(target string) (string, error) {
 		t = seg
 	}
 	t = strings.TrimPrefix(t, "@")
-	if !validHandleRe.MatchString(t) {
+	if !validHandleRe.MatchString(t) || reservedProfiles[strings.ToLower(t)] {
 		return "", fmt.Errorf("invalid x profile handle %q", target)
 	}
 	return t, nil
@@ -427,13 +472,25 @@ func isXHost(host string) bool {
 		h == "twitter.com" || strings.HasSuffix(h, ".twitter.com")
 }
 
-func isLoginPath(lowURL string) bool {
-	u, err := url.Parse(lowURL)
-	if err != nil {
-		return false
+func hasPathPrefix(path, prefix string) bool {
+	return path == prefix || strings.HasPrefix(path, prefix+"/")
+}
+
+func collectTopMaps(v any) []map[string]any {
+	switch x := v.(type) {
+	case map[string]any:
+		return []map[string]any{x}
+	case []any:
+		var out []map[string]any
+		for _, item := range x {
+			if m := asMap(item); m != nil {
+				out = append(out, m)
+			}
+		}
+		return out
+	default:
+		return nil
 	}
-	p := strings.TrimSuffix(strings.ToLower(u.Path), "/")
-	return p == "/login"
 }
 
 func walkGraphQL(v any, emit func(map[string]any)) {
@@ -445,11 +502,13 @@ func walkGraphQL(v any, emit func(map[string]any)) {
 		if entryID, _ := node["entryId"].(string); strings.HasPrefix(entryID, "promoted-tweet-") {
 			return
 		}
-		if tr, ok := node["tweet_results"].(map[string]any); ok {
-			if res, ok := tr["result"].(map[string]any); ok {
-				emit(res)
+		for _, key := range []string{"tweet_results", "tweetResult"} {
+			if tr, ok := node[key].(map[string]any); ok {
+				if res, ok := tr["result"].(map[string]any); ok {
+					emit(res)
+				}
+				return
 			}
-			return
 		}
 		for _, val := range node {
 			walkGraphQL(val, emit)
@@ -849,7 +908,7 @@ func parseNotificationsV2(root map[string]any) []model.CapturedPost {
 		if tObj == nil {
 			continue
 		}
-		p, ok := buildV2Tweet(tObj, tweetsMap, usersMap)
+		p, ok := buildV2Tweet(tObj, tweetsMap, usersMap, make(map[string]bool), 0)
 		if !ok || p.RemoteID == "" {
 			continue
 		}
@@ -881,11 +940,23 @@ func collectV2TimelineIDs(v any, out *[]string) {
 	}
 }
 
-func buildV2Tweet(tObj, tweetsMap, usersMap map[string]any) (model.CapturedPost, bool) {
+func buildV2Tweet(tObj, tweetsMap, usersMap map[string]any, visited map[string]bool, depth int) (model.CapturedPost, bool) {
+	if tObj == nil || depth > 2 {
+		return model.CapturedPost{}, false
+	}
+	remoteID := firstNonEmpty(asString(tObj["id_str"]), asString(tObj["id"]))
+	if remoteID != "" {
+		if visited[remoteID] {
+			return model.CapturedPost{}, false
+		}
+		visited[remoteID] = true
+		defer delete(visited, remoteID)
+	}
+
 	if rtID := asString(tObj["retweeted_status_id_str"]); rtID != "" {
 		if origObj := asMap(tweetsMap[rtID]); origObj != nil {
 			retweeter := asMap(usersMap[asString(tObj["user_id_str"])])
-			p, ok := buildV2Tweet(origObj, tweetsMap, usersMap)
+			p, ok := buildV2Tweet(origObj, tweetsMap, usersMap, visited, depth+1)
 			if !ok {
 				return model.CapturedPost{}, false
 			}
@@ -897,7 +968,6 @@ func buildV2Tweet(tObj, tweetsMap, usersMap map[string]any) (model.CapturedPost,
 		}
 	}
 
-	remoteID := firstNonEmpty(asString(tObj["id_str"]), asString(tObj["id"]))
 	if remoteID == "" {
 		return model.CapturedPost{}, false
 	}
@@ -911,9 +981,9 @@ func buildV2Tweet(tObj, tweetsMap, usersMap map[string]any) (model.CapturedPost,
 
 	var quoted *model.QuotedPost
 	qID := asString(tObj["quoted_status_id_str"])
-	if qID != "" {
+	if qID != "" && depth == 0 {
 		if qObj := asMap(tweetsMap[qID]); qObj != nil {
-			if qp, ok := buildV2Tweet(qObj, tweetsMap, usersMap); ok {
+			if qp, ok := buildV2Tweet(qObj, tweetsMap, usersMap, visited, depth+1); ok {
 				pub := qp.PublishedAt
 				quoted = &model.QuotedPost{
 					RemoteID:     qp.RemoteID,
@@ -936,7 +1006,11 @@ func buildV2Tweet(tObj, tweetsMap, usersMap map[string]any) (model.CapturedPost,
 	}
 	inReplyToID := asString(tObj["in_reply_to_status_id_str"])
 	bodyText := html.UnescapeString(firstNonEmpty(asString(tObj["full_text"]), asString(tObj["text"])))
-	rawBytes, _ := json.Marshal(tObj)
+	var rawJSON string
+	if depth == 0 {
+		rawBytes, _ := json.Marshal(tObj)
+		rawJSON = string(rawBytes)
+	}
 
 	return model.CapturedPost{
 		Platform:        model.PlatformX,
@@ -962,7 +1036,7 @@ func buildV2Tweet(tObj, tweetsMap, usersMap map[string]any) (model.CapturedPost,
 			Bookmarks: asInt(tObj["bookmark_count"]),
 		},
 		IsReply: inReplyToID != "",
-		RawJSON: string(rawBytes),
+		RawJSON: rawJSON,
 	}, true
 }
 

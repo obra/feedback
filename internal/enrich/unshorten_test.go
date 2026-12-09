@@ -205,6 +205,44 @@ func TestSafeHTTPClientSSRFAndRedirects(t *testing.T) {
 		_ = resp.Body.Close()
 		t.Fatalf("expected >5 redirects to fail")
 	}
+
+	// Redirects across domain, subdomain, port, or scheme must strip Cookie & Authorization.
+	redirectHeaderCases := []struct {
+		name       string
+		startURL   string
+		nextURL    string
+		wantKept   bool
+	}{
+		{"same origin", "https://cdn.example/a", "https://cdn.example/b", true},
+		{"same origin explicit default port", "https://cdn.example:443/a", "https://cdn.example/b", true},
+		{"cross domain", "https://example.com/a", "https://other.example/b", false},
+		{"subdomain", "https://example.com/a", "https://cdn.example.com/b", false},
+		{"cross port", "http://example.com:8080/a", "http://example.com:8081/b", false},
+		{"https to http downgrade", "https://example.com/a", "http://example.com/b", false},
+	}
+	for _, tc := range redirectHeaderCases {
+		t.Run(tc.name, func(t *testing.T) {
+			origReq, _ := http.NewRequest(http.MethodGet, tc.startURL, nil)
+			nextReq, _ := http.NewRequest(http.MethodGet, tc.nextURL, nil)
+			nextReq.Header.Set("Cookie", "session=secret")
+			nextReq.Header.Set("Authorization", "Bearer tok")
+
+			if err := client.CheckRedirect(nextReq, []*http.Request{origReq}); err != nil {
+				t.Fatalf("CheckRedirect(%s -> %s): %v", tc.startURL, tc.nextURL, err)
+			}
+			gotCookie := nextReq.Header.Get("Cookie")
+			gotAuth := nextReq.Header.Get("Authorization")
+			if tc.wantKept {
+				if gotCookie != "session=secret" || gotAuth != "Bearer tok" {
+					t.Errorf("expected headers preserved on same origin, got Cookie=%q Auth=%q", gotCookie, gotAuth)
+				}
+			} else {
+				if gotCookie != "" || gotAuth != "" {
+					t.Errorf("expected Cookie/Auth stripped on %s, got Cookie=%q Auth=%q", tc.name, gotCookie, gotAuth)
+				}
+			}
+		})
+	}
 }
 
 func TestCleanURLAndIsShortener(t *testing.T) {
@@ -312,6 +350,7 @@ func TestUnshortenerResolveAndCache(t *testing.T) {
 
 	var headCalls atomic.Int32
 	var getCalls atomic.Int32
+	var rateLimitCalls atomic.Int32
 	var srvURL string
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -338,6 +377,18 @@ func TestUnshortenerResolveAndCache(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			// Write > 64KB to verify client stops reading cleanly without error.
 			_, _ = w.Write([]byte(strings.Repeat("x", 128*1024)))
+		case "/ratelimit":
+			if rateLimitCalls.Add(1) == 1 {
+				w.WriteHeader(http.StatusTooManyRequests)
+				return
+			}
+			http.Redirect(w, r, srvURL+"/target?id=recovered", http.StatusMovedPermanently)
+		case "/timeout":
+			if r.URL.RawQuery == "first=1" {
+				w.WriteHeader(http.StatusRequestTimeout)
+				return
+			}
+			http.Redirect(w, r, srvURL+"/target?id=timeout-ok", http.StatusMovedPermanently)
 		case "/target", "/target2":
 			w.WriteHeader(http.StatusOK)
 			_, _ = w.Write([]byte("ok"))
@@ -357,7 +408,11 @@ func TestUnshortenerResolveAndCache(t *testing.T) {
 				clone.URL.Scheme = "http"
 				clone.URL.Host = strings.TrimPrefix(srvURL, "http://")
 			}
-			return srv.Client().Transport.RoundTrip(clone)
+			resp, err := srv.Client().Transport.RoundTrip(clone)
+			if err == nil && resp != nil && resp.Request == clone {
+				resp.Request = r
+			}
+			return resp, err
 		}),
 	}
 
@@ -415,6 +470,25 @@ func TestUnshortenerResolveAndCache(t *testing.T) {
 	gotBig := u.Resolve(ctx, "https://bit.ly/bigget")
 	if gotBig == "https://stale.example/old" || getCalls.Load() == prevGet {
 		t.Fatalf("expected stale cache entry to trigger re-resolve, got %q (getCalls=%d)", gotBig, getCalls.Load())
+	}
+
+	// Transient 429 must NOT be cached: second attempt must re-resolve to redirected target.
+	if got429 := u.Resolve(ctx, "https://t.co/ratelimit"); got429 != "https://t.co/ratelimit" {
+		t.Fatalf("Resolve on 429 = %q, want original cleaned URL", got429)
+	}
+	if _, ok, err := st.GetResolvedURL(ctx, "https://t.co/ratelimit", 24*time.Hour); err != nil || ok {
+		t.Fatalf("429 response must not be cached in DB, got ok=%v err=%v", ok, err)
+	}
+	if gotRecovered := u.Resolve(ctx, "https://t.co/ratelimit"); gotRecovered != srvURL+"/target?id=recovered" {
+		t.Fatalf("Resolve after 429 recovery = %q, want %q", gotRecovered, srvURL+"/target?id=recovered")
+	}
+
+	// Transient 408 must NOT be cached either.
+	if got408 := u.Resolve(ctx, "https://t.co/timeout?first=1"); got408 != "https://t.co/timeout?first=1" {
+		t.Fatalf("Resolve on 408 = %q, want cleaned input", got408)
+	}
+	if _, ok, err := st.GetResolvedURL(ctx, "https://t.co/timeout?first=1", 24*time.Hour); err != nil || ok {
+		t.Fatalf("408 response must not be cached in DB, got ok=%v err=%v", ok, err)
 	}
 
 	// Network failure falls back safely to cleaned input.

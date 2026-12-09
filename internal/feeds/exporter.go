@@ -998,15 +998,18 @@ func buildFeedbackMeta(entry enrich.FeedEntry, parts []model.Post) feedbackItemM
 			PublishedAt:  qp.PublishedAt,
 		}
 		for _, u := range qp.OutboundURLs {
-			if c := safeHTTPURL(u.ResolvedURL); c != "" {
-				sanitized.OutboundURLs = append(sanitized.OutboundURLs, model.OutboundURL{
-					RawURL:      safeHTTPURL(u.RawURL),
-					ResolvedURL: c,
-					DisplayURL:  u.DisplayURL,
-					Title:       u.Title,
-					Description: u.Description,
-				})
+			cleanRaw := safeHTTPURL(u.RawURL)
+			cleanRes := safeHTTPURL(u.ResolvedURL)
+			if cleanRaw == "" && cleanRes == "" {
+				continue
 			}
+			sanitized.OutboundURLs = append(sanitized.OutboundURLs, model.OutboundURL{
+				RawURL:      cleanRaw,
+				ResolvedURL: cleanRes,
+				DisplayURL:  u.DisplayURL,
+				Title:       u.Title,
+				Description: u.Description,
+			})
 		}
 		meta.QuotedPost = sanitized
 	}

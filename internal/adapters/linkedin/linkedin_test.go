@@ -96,6 +96,26 @@ func TestLinkedInMetadataAndTargetURLs(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name:    "profile single dot",
+			src:     model.Source{Kind: model.KindProfile, Target: "."},
+			wantErr: true,
+		},
+		{
+			name:    "profile double dot",
+			src:     model.Source{Kind: model.KindProfile, Target: ".."},
+			wantErr: true,
+		},
+		{
+			name:    "profile in double dot",
+			src:     model.Source{Kind: model.KindProfile, Target: "in/.."},
+			wantErr: true,
+		},
+		{
+			name:    "profile company dot",
+			src:     model.Source{Kind: model.KindProfile, Target: "company/."},
+			wantErr: true,
+		},
+		{
 			name:    "profile invalid foreign url",
 			src:     model.Source{Kind: model.KindProfile, Target: "https://evil.example/in/alice"},
 			wantErr: true,
@@ -152,6 +172,7 @@ func TestLinkedInMatchResponse(t *testing.T) {
 		{"https://www.linkedin.com/voyager/api/graphql", "application/json", 403, false},
 		{"https://www.linkedin.com/voyager/api/messaging/conversations", "application/json", 200, false},
 		{"https://evil.example/voyager/api/graphql", "application/json", 200, false},
+		{"ws://www.linkedin.com/voyager/api/graphql", "application/json", 200, false},
 	}
 
 	for _, tc := range tests {
@@ -280,6 +301,33 @@ func TestLinkedInParseResponseVoyager(t *testing.T) {
 		t.Errorf("classic outbound_urls = %+v", classicRes.Posts[0].OutboundURLs)
 	}
 
+	// Resolved *elements URNs pointing to non-Update entities must fall back to included[] Updates.
+	elemFallback := []byte(`{
+		"data": {
+			"feedDash": {
+				"*elements": ["urn:li:fsd_feedItemWrapper:1"]
+			}
+		},
+		"included": [
+			{"$type": "com.linkedin.voyager.dash.feed.FeedItemWrapper", "entityUrn": "urn:li:fsd_feedItemWrapper:1"},
+			{
+				"$type": "com.linkedin.voyager.dash.feed.Update",
+				"entityUrn": "urn:li:fsd_update:(urn:li:activity:7278999000,FEED_DETAIL,EMPTY,DEFAULT,false)",
+				"metadata": {"backendUrn": "urn:li:activity:7278999000", "createdAt": 1765219500000},
+				"*actor": "urn:li:fsd_actor:901",
+				"commentary": {"text": {"text": "Fallback from included[]"}}
+			},
+			{"$type": "com.linkedin.voyager.dash.feed.Actor", "entityUrn": "urn:li:fsd_actor:901", "name": {"text": "Inc Author"}, "navigationContext": {"actionTarget": "https://www.linkedin.com/in/inc-author/"}}
+		]
+	}`)
+	incRes, err := a.ParseResponse(src, "https://www.linkedin.com/voyager/api/graphql", elemFallback)
+	if err != nil {
+		t.Fatalf("ParseResponse(elemFallback) error: %v", err)
+	}
+	if len(incRes.Posts) != 1 || incRes.Posts[0].RemoteID != "urn:li:activity:7278999000" {
+		t.Fatalf("elemFallback posts = %+v, want included fallback post", incRes.Posts)
+	}
+
 	rl := []byte(`{"status":429,"message":"Too many requests"}`)
 	rlRes, err := a.ParseResponse(src, "https://www.linkedin.com/voyager/api/graphql", rl)
 	if err != nil {
@@ -308,10 +356,13 @@ func TestLinkedInDetectChallengeAndDOMFallback(t *testing.T) {
 		{"authwall url", "https://www.linkedin.com/authwall?trk=gf", "Sign Up", "", adapters.ChallengeLogin},
 		{"login path", "https://www.linkedin.com/login", "LinkedIn Login", "", adapters.ChallengeLogin},
 		{"sign in phrase", "https://www.linkedin.com/feed/", "Sign in | LinkedIn", "", adapters.ChallengeLogin},
+		{"login subpath", "https://www.linkedin.com/login/submit", "LinkedIn", "", adapters.ChallengeLogin},
 		{"security verification", "https://www.linkedin.com/feed/", "Security Verification", "", adapters.ChallengeLogin},
 		{"quick security check", "https://www.linkedin.com/feed/", "LinkedIn", "Let's do a quick security check before continuing.", adapters.ChallengeLogin},
 		{"rate limit", "https://www.linkedin.com/feed/", "LinkedIn", "HTTP 429 Too many requests", adapters.ChallengeRateLimited},
 		{"normal feed", "https://www.linkedin.com/feed/?sortBy=date_posted", "(2) Feed | LinkedIn", "Alice Engineer posted 4h ago", adapters.ChallengeNone},
+		{"normal timeline false positive guard short", "https://www.linkedin.com/feed/?sortBy=date_posted", "(2) Feed | LinkedIn", "Great design in this reader; API rate limit exceeded; captcha; something went wrong", adapters.ChallengeNone},
+		{"normal timeline false positive guard long", "https://www.linkedin.com/feed/?sortBy=date_posted", "(2) Feed | LinkedIn", strings.Repeat("Normal LinkedIn timeline post. ", 30) + "Let's do a quick security check.", adapters.ChallengeNone},
 	}
 
 	for _, tc := range cases {

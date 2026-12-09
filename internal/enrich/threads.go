@@ -123,7 +123,7 @@ func findThreadRoot(posts []model.Post, byKey map[postKey]int, start int) int {
 		if p.InReplyToID == "" || p.ConversationID == "" {
 			return cur
 		}
-		if p.InReplyToAuthor != "" && !strings.EqualFold(p.InReplyToAuthor, p.AuthorHandle) {
+		if p.InReplyToAuthor != "" && !sameHandle(p.InReplyToAuthor, p.AuthorHandle) {
 			return cur
 		}
 
@@ -135,13 +135,20 @@ func findThreadRoot(posts []model.Post, byKey map[postKey]int, start int) int {
 		parent := posts[parentIdx]
 		if parent.Platform != p.Platform ||
 			parent.ConversationID != p.ConversationID ||
-			!strings.EqualFold(parent.AuthorHandle, p.AuthorHandle) {
+			!sameHandle(parent.AuthorHandle, p.AuthorHandle) {
 			return cur
 		}
 
 		visited[parentIdx] = true
 		cur = parentIdx
 	}
+}
+
+func sameHandle(a, b string) bool {
+	return strings.EqualFold(
+		strings.TrimPrefix(strings.TrimSpace(a), "@"),
+		strings.TrimPrefix(strings.TrimSpace(b), "@"),
+	)
 }
 
 func maxPostTime(p model.Post) time.Time {

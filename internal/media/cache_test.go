@@ -12,6 +12,7 @@ import (
 	"image/png"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -312,6 +313,21 @@ func TestOpenAssetTraversalAndPruneLRU(t *testing.T) {
 		t.Fatalf("OpenAsset path missing on disk: %v", err)
 	}
 
+	// A stale temp file with the evicted asset's SHA prefix must NOT be deleted by Prune.
+	staleTmp := filepath.Join(mediaDir, a2.SHA256[:2], a2.SHA256+".99999.tmp")
+	if err := os.WriteFile(staleTmp, []byte("tmp"), 0o600); err != nil {
+		t.Fatalf("WriteFile stale tmp: %v", err)
+	}
+
+	// Empty dir guards on OpenAsset and Prune must fail without evicting DB rows.
+	emptyDirCache := NewCache(st, "", maxBytes, srv.Client())
+	if _, _, err := emptyDirCache.OpenAsset(ctx, a1.SHA256); err == nil {
+		t.Fatalf("expected OpenAsset with empty dir to fail")
+	}
+	if _, err := emptyDirCache.Prune(ctx); err == nil {
+		t.Fatalf("expected Prune with empty dir to fail")
+	}
+
 	pruned, err := cache.Prune(ctx)
 	if err != nil {
 		t.Fatalf("Prune: %v", err)
@@ -328,6 +344,9 @@ func TestOpenAssetTraversalAndPruneLRU(t *testing.T) {
 	if _, err := os.Stat(a2Disk); !os.IsNotExist(err) {
 		t.Fatalf("expected pruned file %s deleted from disk, stat err=%v", a2Disk, err)
 	}
+	if _, err := os.Stat(staleTmp); err != nil {
+		t.Fatalf("expected unrelated tmp file %s preserved during Prune, stat err=%v", staleTmp, err)
+	}
 	if _, _, err := cache.OpenAsset(ctx, a1.SHA256); err != nil {
 		t.Fatalf("expected touched asset a1 retained: %v", err)
 	}
@@ -335,3 +354,138 @@ func TestOpenAssetTraversalAndPruneLRU(t *testing.T) {
 		t.Fatalf("expected newest asset a3 retained: %v", err)
 	}
 }
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestFetchAndStoreStripsCookieOnRedirects(t *testing.T) {
+	ctx := context.Background()
+	st := openMediaTestStore(t)
+	pngBytes := makeTestPNG(t, color.RGBA{B: 255, A: 255})
+
+	// Case 1 & 2: Cross-domain and subdomain redirects using a custom client with nil CheckRedirect.
+	for _, tc := range []struct {
+		name     string
+		startURL string
+		redirURL string
+	}{
+		{
+			name:     "cross-domain",
+			startURL: "https://media.example.com/start.png",
+			redirURL: "https://evil.other.test/final.png",
+		},
+		{
+			name:     "subdomain",
+			startURL: "https://example.com/start.png",
+			redirURL: "https://cdn.example.com/final.png",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mediaDir := t.TempDir()
+			var sawCookie atomic.Value
+			sawCookie.Store("")
+			var step atomic.Int32
+
+			customClient := &http.Client{
+				Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					n := step.Add(1)
+					if n == 1 {
+						// First cookieless request gets 403 to trigger cookie retry.
+						return &http.Response{StatusCode: http.StatusForbidden, Body: http.NoBody, Request: r}, nil
+					}
+					if r.URL.String() == tc.startURL {
+						return &http.Response{
+							StatusCode: http.StatusFound,
+							Header:     http.Header{"Location": []string{tc.redirURL}},
+							Body:       http.NoBody,
+							Request:    r,
+						}, nil
+					}
+					sawCookie.Store(r.Header.Get("Cookie"))
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Body:       ioNopCloser(bytes.NewReader(pngBytes)),
+						Request:    r,
+					}, nil
+				}),
+			}
+			cache := NewCache(st, mediaDir, 10<<20, customClient)
+			if _, err := cache.FetchAndStore(ctx, tc.startURL, "session=secret"); err != nil {
+				t.Fatalf("FetchAndStore(%s): %v", tc.name, err)
+			}
+			if got := sawCookie.Load().(string); got != "" {
+				t.Fatalf("%s redirect leaked Cookie header %q", tc.name, got)
+			}
+		})
+	}
+
+	// Case 3: Cross-port redirect using two real httptest servers on distinct loopback ports.
+	t.Run("cross-port", func(t *testing.T) {
+		mediaDir := t.TempDir()
+		var targetCookie atomic.Value
+		targetCookie.Store("")
+		targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			targetCookie.Store(r.Header.Get("Cookie"))
+			_, _ = w.Write(pngBytes)
+		}))
+		defer targetSrv.Close()
+
+		var startCalls atomic.Int32
+		startSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if startCalls.Add(1) == 1 && r.Header.Get("Cookie") == "" {
+				w.WriteHeader(http.StatusForbidden)
+				return
+			}
+			http.Redirect(w, r, targetSrv.URL+"/img.png", http.StatusFound)
+		}))
+		defer startSrv.Close()
+
+		cache := NewCache(st, mediaDir, 10<<20, startSrv.Client())
+		if _, err := cache.FetchAndStore(ctx, startSrv.URL+"/img.png", "session=secret"); err != nil {
+			t.Fatalf("FetchAndStore cross-port: %v", err)
+		}
+		if got := targetCookie.Load().(string); got != "" {
+			t.Fatalf("cross-port redirect leaked Cookie header %q", got)
+		}
+	})
+
+	// Case 4: HTTPS -> HTTP downgrade redirect using real TLS and plain httptest servers.
+	t.Run("https-to-http", func(t *testing.T) {
+		mediaDir := t.TempDir()
+		var plainCookie atomic.Value
+		plainCookie.Store("")
+		plainSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			plainCookie.Store(r.Header.Get("Cookie"))
+			_, _ = w.Write(pngBytes)
+		}))
+		defer plainSrv.Close()
+
+		var tlsCalls atomic.Int32
+		tlsSrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if tlsCalls.Add(1) == 1 && r.Header.Get("Cookie") == "" {
+				w.WriteHeader(http.StatusUnauthorized)
+				return
+			}
+			u, _ := url.Parse(plainSrv.URL + "/downgraded.png")
+			http.Redirect(w, r, u.String(), http.StatusFound)
+		}))
+		defer tlsSrv.Close()
+
+		cache := NewCache(st, mediaDir, 10<<20, tlsSrv.Client())
+		if _, err := cache.FetchAndStore(ctx, tlsSrv.URL+"/protected.png", "session=secret"); err != nil {
+			t.Fatalf("FetchAndStore https->http: %v", err)
+		}
+		if got := plainCookie.Load().(string); got != "" {
+			t.Fatalf("HTTPS->HTTP downgrade redirect leaked Cookie header %q", got)
+		}
+	})
+}
+
+type nopCloser struct{ *bytes.Reader }
+
+func (nopCloser) Close() error { return nil }
+
+func ioNopCloser(r *bytes.Reader) nopCloser { return nopCloser{r} }

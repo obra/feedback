@@ -94,6 +94,10 @@ func (a *Adapter) MatchResponse(reqURL, mimeType string, status int) bool {
 	if err != nil {
 		return false
 	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
 	if !isThreadsHost(u.Hostname()) {
 		return false
 	}
@@ -110,28 +114,47 @@ func (a *Adapter) ParseSSRBlob(src model.Source, blob []byte) (adapters.ParseRes
 }
 
 func (a *Adapter) DetectChallenge(pageURL, title, bodySnippet string) (adapters.ChallengeKind, string) {
-	lowURL := strings.ToLower(pageURL)
-	combined := strings.ToLower(title + "\n" + bodySnippet)
+	u, err := url.Parse(pageURL)
+	if err == nil {
+		p := strings.TrimSuffix(strings.ToLower(u.Path), "/")
+		if hasPathPrefix(p, "/login") ||
+			hasPathPrefix(p, "/accounts/login") ||
+			hasPathPrefix(p, "/challenge") {
+			return adapters.ChallengeLogin, "threads login or challenge redirect: " + pageURL
+		}
+	} else {
+		lowURL := strings.ToLower(pageURL)
+		if strings.Contains(lowURL, "/accounts/login") || strings.Contains(lowURL, "/challenge/") {
+			return adapters.ChallengeLogin, "threads login or challenge redirect: " + pageURL
+		}
+	}
 
-	if strings.Contains(combined, "please wait a few minutes") ||
-		strings.Contains(combined, "rate limit") ||
-		strings.Contains(combined, "too many requests") {
+	normTitle := strings.TrimSpace(strings.ToLower(title))
+	if strings.HasPrefix(normTitle, "rate limit exceeded") || normTitle == "too many requests" {
 		return adapters.ChallengeRateLimited, "threads rate limit detected"
 	}
-
-	if strings.Contains(lowURL, "/accounts/login") ||
-		strings.Contains(lowURL, "/challenge/") ||
-		isLoginPath(lowURL) {
-		return adapters.ChallengeLogin, "threads login or challenge redirect: " + pageURL
+	if strings.HasPrefix(normTitle, "log in to threads") ||
+		strings.HasPrefix(normTitle, "log in • threads") ||
+		strings.HasPrefix(normTitle, "login • threads") ||
+		strings.HasPrefix(normTitle, "log in · threads") ||
+		normTitle == "log in to continue" ||
+		normTitle == "something went wrong" {
+		return adapters.ChallengeLogin, "threads challenge title detected: " + title
 	}
 
-	for _, phrase := range []string{
-		"log in to threads",
-		"log in to continue",
-		"something went wrong",
-	} {
-		if strings.Contains(combined, phrase) {
-			return adapters.ChallengeLogin, "threads challenge detected: " + phrase
+	trimmedBody := strings.TrimSpace(bodySnippet)
+	if len(trimmedBody) > 0 && len(trimmedBody) < 600 {
+		normBody := strings.ToLower(trimmedBody)
+		if strings.Contains(normBody, "please wait a few minutes before you try again") ||
+			strings.Contains(normBody, "sorry, you are rate limited") {
+			return adapters.ChallengeRateLimited, "threads rate limit detected"
+		}
+		if strings.HasPrefix(normBody, "log in to threads") ||
+			strings.HasPrefix(normBody, "log in to continue") ||
+			strings.Contains(normBody, "log in with your instagram account") ||
+			strings.Contains(normBody, "something went wrong, please try again") ||
+			strings.Contains(normBody, "something went wrong. there's an issue") {
+			return adapters.ChallengeLogin, "threads challenge interstitial detected"
 		}
 	}
 
@@ -371,9 +394,12 @@ func parseThreadItems(items []any, addPost func(model.CapturedPost, bool)) {
 		return
 	}
 
-	rootID := parsed[0].RemoteID
+	rootID := ""
+	if !isRepostItem[0] {
+		rootID = parsed[0].RemoteID
+	}
 	for i := range parsed {
-		if isRepostItem[i] {
+		if isRepostItem[i] || isRepostItem[0] {
 			if parsed[i].ConversationID == "" {
 				parsed[i].ConversationID = parsed[i].RemoteID
 			}
@@ -386,7 +412,7 @@ func parseThreadItems(items []any, addPost func(model.CapturedPost, bool)) {
 		if parsed[i].ThreadRootRemoteID == "" && strings.EqualFold(parsed[i].AuthorHandle, parsed[0].AuthorHandle) {
 			parsed[i].ThreadRootRemoteID = rootID
 		}
-		if i > 0 && parsed[i-1].RemoteID != "" {
+		if i > 0 && !isRepostItem[i-1] && parsed[i-1].RemoteID != "" {
 			if parsed[i].InReplyToID == "" {
 				parsed[i].InReplyToID = parsed[i-1].RemoteID
 			}
@@ -418,7 +444,7 @@ func parsePostOrRepost(postMap map[string]any) (model.CapturedPost, bool) {
 		if share := asMap(tpa["share_info"]); share != nil {
 			if rp := asMap(share["reposted_post"]); rp != nil {
 				outerUser := asMap(postMap["user"])
-				p, ok := parseSinglePost(rp)
+				p, ok := parseSinglePost(rp, 0)
 				if !ok {
 					return model.CapturedPost{}, false
 				}
@@ -430,10 +456,10 @@ func parsePostOrRepost(postMap map[string]any) (model.CapturedPost, bool) {
 			}
 		}
 	}
-	return parseSinglePost(postMap)
+	return parseSinglePost(postMap, 0)
 }
 
-func parseSinglePost(postMap map[string]any) (model.CapturedPost, bool) {
+func parseSinglePost(postMap map[string]any, depth int) (model.CapturedPost, bool) {
 	pk := asString(postMap["pk"])
 	code := asString(postMap["code"])
 	remoteID := firstNonEmpty(pk, code, asString(postMap["id"]))
@@ -456,10 +482,10 @@ func parseSinglePost(postMap map[string]any) (model.CapturedPost, bool) {
 	media := extractMedia(postMap)
 
 	var quoted *model.QuotedPost
-	if tpa != nil {
+	if depth == 0 && tpa != nil {
 		if share := asMap(tpa["share_info"]); share != nil {
 			if qpMap := asMap(share["quoted_post"]); qpMap != nil {
-				quoted = parseQuotedPost(qpMap)
+				quoted = parseQuotedPost(qpMap, depth+1)
 			}
 		}
 	}
@@ -490,7 +516,11 @@ func parseSinglePost(postMap map[string]any) (model.CapturedPost, bool) {
 	postSlug := firstNonEmpty(code, remoteID)
 	permalink := fmt.Sprintf("https://www.threads.com/@%s/post/%s", handle, postSlug)
 	pubAt := parseUnixSec(postMap["taken_at"])
-	rawBytes, _ := json.Marshal(postMap)
+	var rawJSON string
+	if depth == 0 {
+		rawBytes, _ := json.Marshal(postMap)
+		rawJSON = string(rawBytes)
+	}
 
 	return model.CapturedPost{
 		Platform:        model.PlatformThreads,
@@ -510,12 +540,15 @@ func parseSinglePost(postMap map[string]any) (model.CapturedPost, bool) {
 		QuotedPost:      quoted,
 		Metrics:         metrics,
 		IsReply:         isReply,
-		RawJSON:         string(rawBytes),
+		RawJSON:         rawJSON,
 	}, true
 }
 
-func parseQuotedPost(qpMap map[string]any) *model.QuotedPost {
-	p, ok := parseSinglePost(qpMap)
+func parseQuotedPost(qpMap map[string]any, depth int) *model.QuotedPost {
+	if depth > 1 {
+		return nil
+	}
+	p, ok := parseSinglePost(qpMap, depth)
 	if !ok {
 		return nil
 	}
@@ -702,7 +735,7 @@ func parseProfileHandle(target string) (string, error) {
 		t = seg
 	}
 	t = strings.TrimPrefix(t, "@")
-	if !validHandleRe.MatchString(t) {
+	if t == "." || t == ".." || !validHandleRe.MatchString(t) {
 		return "", fmt.Errorf("invalid threads profile handle %q", target)
 	}
 	return t, nil
@@ -714,13 +747,8 @@ func isThreadsHost(host string) bool {
 		h == "threads.net" || strings.HasSuffix(h, ".threads.net")
 }
 
-func isLoginPath(lowURL string) bool {
-	u, err := url.Parse(lowURL)
-	if err != nil {
-		return false
-	}
-	p := strings.TrimSuffix(strings.ToLower(u.Path), "/")
-	return p == "/login"
+func hasPathPrefix(path, prefix string) bool {
+	return path == prefix || strings.HasPrefix(path, prefix+"/")
 }
 
 func parseUnixSec(v any) time.Time {
