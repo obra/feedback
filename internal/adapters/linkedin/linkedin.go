@@ -144,6 +144,8 @@ func (a *Adapter) ParseResponse(src model.Source, reqURL string, body []byte) (a
 		}
 	}
 
+	allowNotificationCards := src.Kind == model.KindMentions
+
 	var candidates []map[string]any
 	seenEntityURNs := make(map[string]bool)
 
@@ -157,7 +159,7 @@ func (a *Adapter) ParseResponse(src model.Source, reqURL string, body []byte) (a
 	}
 
 	for _, item := range asSlice(root["elements"]) {
-		if m := asMap(item); m != nil && (looksLikeUpdate(m) || looksLikeNotificationCard(m)) {
+		if m := asMap(item); m != nil && (looksLikeUpdate(m) || (allowNotificationCards && looksLikeNotificationCard(m))) {
 			candidates = append(candidates, m)
 		}
 	}
@@ -171,6 +173,9 @@ func (a *Adapter) ParseResponse(src model.Source, reqURL string, body []byte) (a
 			var p model.CapturedPost
 			var ok bool
 			if looksLikeNotificationCard(cand) {
+				if !allowNotificationCards {
+					continue
+				}
 				p, ok = parseNotificationCard(cand, urnMap)
 			} else {
 				p, ok = parseUpdate(cand, urnMap, now, map[string]bool{})
@@ -191,7 +196,7 @@ func (a *Adapter) ParseResponse(src model.Source, reqURL string, body []byte) (a
 		var fallback []map[string]any
 		for _, item := range included {
 			m := asMap(item)
-			if m == nil || (!looksLikeUpdate(m) && !looksLikeNotificationCard(m)) {
+			if m == nil || (!looksLikeUpdate(m) && !(allowNotificationCards && looksLikeNotificationCard(m))) {
 				continue
 			}
 			urn := firstNonEmpty(asString(m["entityUrn"]), asString(m["urn"]))
@@ -293,7 +298,7 @@ func (a *Adapter) DOMFallbackJS(src model.Source) string {
   function cleanAuthorName(raw) {
     if (!raw) return "";
     const s = raw.trim();
-    const m = s.match(/^View\s+(.+?)(?:[\u2019']s?\s+profile)$/i);
+    const m = s.match(/^(?:View\s+)?(.+?)(?:[\u2019']s?\s+profile\.?)$/i);
     if (m && m[1]) return m[1].trim();
     return s.split("\n")[0].replace(/\s*[\u2022\u00b7].*$/, "").trim();
   }
@@ -896,14 +901,17 @@ func cleanAccessibilityName(raw string) string {
 		low = strings.ToLower(s)
 	}
 	if strings.HasPrefix(low, "view ") {
-		rest := strings.TrimSpace(s[len("view "):])
-		for _, suffix := range []string{"’s profile", "'s profile", "’ profile", "' profile"} {
-			if strings.HasSuffix(strings.ToLower(rest), suffix) {
-				rest = strings.TrimSpace(rest[:len(rest)-len(suffix)])
-				break
-			}
+		s = strings.TrimSpace(s[len("view "):])
+		low = strings.ToLower(s)
+	}
+	for _, suffix := range []string{
+		"’s profile.", "'s profile.", "’ profile.", "' profile.",
+		"’s profile", "'s profile", "’ profile", "' profile",
+	} {
+		if strings.HasSuffix(low, suffix) {
+			s = strings.TrimSpace(s[:len(s)-len(suffix)])
+			break
 		}
-		s = rest
 	}
 	return strings.TrimSpace(s)
 }

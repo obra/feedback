@@ -647,4 +647,45 @@ func TestLinkedInParseNotificationCards(t *testing.T) {
 	if bp.RemoteID != "notif:urn:li:activity:7534411111111111111" || bp.AuthorName != "Bob Curator" || bp.AuthorHandle != "bob-curator" || bp.Permalink != "https://www.linkedin.com/feed/update/urn:li:activity:7534411111111111111/" {
 		t.Errorf("bare activity card = %+v", bp)
 	}
+
+	// Trailing possessive profile text without "View " prefix (live LinkedIn shape) cleans cleanly.
+	possessiveCard := []byte(`{
+		"data": {"paging": {"count": 1}},
+		"included": [
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:201",
+				"publishedAt": 1765242000000,
+				"headline": {"text": "Bekah reacted to your post"},
+				"headerImage": {"accessibilityText": "Bekah Hawrot Weigel’s profile.", "actionTarget": "/in/bekahhw/"},
+				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3Aactivity%3A7534422222222222222/"}
+			}
+		]
+	}`)
+	possRes, err := a.ParseResponse(src, "https://www.linkedin.com/voyager/api/voyagerIdentityDashNotificationCards", possessiveCard)
+	if err != nil || len(possRes.Posts) != 1 {
+		t.Fatalf("possessive card parse = (%+v, %v)", possRes, err)
+	}
+	if possRes.Posts[0].AuthorName != "Bekah Hawrot Weigel" {
+		t.Errorf("possessive AuthorName = %q, want %q", possRes.Posts[0].AuthorName, "Bekah Hawrot Weigel")
+	}
+
+	// Non-mentions sources (like LinkedIn Recent feed) must ignore navbar notification cards
+	// so LinkedIn's background bell fetch never hijacks feed capture or blocks SDUI DOM capture.
+	followingSrc := model.Source{Platform: model.PlatformLinkedIn, Kind: model.KindFollowing}
+	feedRes, err := a.ParseResponse(followingSrc, "https://www.linkedin.com/voyager/api/voyagerIdentityDashNotificationCards", possessiveCard)
+	if err != nil {
+		t.Fatalf("following ParseResponse error: %v", err)
+	}
+	if len(feedRes.Posts) != 0 {
+		t.Errorf("following ParseResponse returned %d notification cards, want 0", len(feedRes.Posts))
+	}
+	// Mixed payload on KindFollowing keeps real Update posts while ignoring notification cards.
+	mixedFeedRes, err := a.ParseResponse(followingSrc, "https://www.linkedin.com/voyager/api/graphql", payload)
+	if err != nil {
+		t.Fatalf("following mixed ParseResponse error: %v", err)
+	}
+	if len(mixedFeedRes.Posts) != 1 || mixedFeedRes.Posts[0].RemoteID != "urn:li:activity:7534406945986969600" {
+		t.Errorf("following mixed ParseResponse = %+v, want only real Update post", mixedFeedRes.Posts)
+	}
 }
