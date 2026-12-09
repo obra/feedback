@@ -164,7 +164,9 @@ func (s *Store) ListSources(ctx context.Context, platform string) ([]model.Sourc
 		rows, err = s.db.QueryContext(ctx, `
 			SELECT id, platform, kind, title, slug, target, search_sort, enabled,
 			       interval_min_sec, interval_max_sec, last_polled_at, next_poll_at,
-			       last_error, last_item_count, created_at, updated_at
+			       last_error, last_item_count,
+			       (SELECT COUNT(*) FROM source_posts sp WHERE sp.source_id = sources.id) AS stored_item_count,
+			       created_at, updated_at
 			FROM sources
 			ORDER BY platform ASC, id ASC
 		`)
@@ -172,7 +174,9 @@ func (s *Store) ListSources(ctx context.Context, platform string) ([]model.Sourc
 		rows, err = s.db.QueryContext(ctx, `
 			SELECT id, platform, kind, title, slug, target, search_sort, enabled,
 			       interval_min_sec, interval_max_sec, last_polled_at, next_poll_at,
-			       last_error, last_item_count, created_at, updated_at
+			       last_error, last_item_count,
+			       (SELECT COUNT(*) FROM source_posts sp WHERE sp.source_id = sources.id) AS stored_item_count,
+			       created_at, updated_at
 			FROM sources
 			WHERE platform = ?
 			ORDER BY id ASC
@@ -202,7 +206,9 @@ func (s *Store) GetSource(ctx context.Context, id int64) (model.Source, error) {
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, platform, kind, title, slug, target, search_sort, enabled,
 		       interval_min_sec, interval_max_sec, last_polled_at, next_poll_at,
-		       last_error, last_item_count, created_at, updated_at
+		       last_error, last_item_count,
+		       (SELECT COUNT(*) FROM source_posts sp WHERE sp.source_id = sources.id) AS stored_item_count,
+		       created_at, updated_at
 		FROM sources
 		WHERE id = ?
 	`, id)
@@ -221,7 +227,9 @@ func (s *Store) GetSourceBySlug(ctx context.Context, platform, slug string) (mod
 	row := s.db.QueryRowContext(ctx, `
 		SELECT id, platform, kind, title, slug, target, search_sort, enabled,
 		       interval_min_sec, interval_max_sec, last_polled_at, next_poll_at,
-		       last_error, last_item_count, created_at, updated_at
+		       last_error, last_item_count,
+		       (SELECT COUNT(*) FROM source_posts sp WHERE sp.source_id = sources.id) AS stored_item_count,
+		       created_at, updated_at
 		FROM sources
 		WHERE platform = ? AND slug = ?
 	`, platform, slug)
@@ -343,7 +351,9 @@ func (s *Store) DueSources(ctx context.Context, now time.Time) ([]model.Source, 
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT s.id, s.platform, s.kind, s.title, s.slug, s.target, s.search_sort, s.enabled,
 		       s.interval_min_sec, s.interval_max_sec, s.last_polled_at, s.next_poll_at,
-		       s.last_error, s.last_item_count, s.created_at, s.updated_at
+		       s.last_error, s.last_item_count,
+		       (SELECT COUNT(*) FROM source_posts sp WHERE sp.source_id = s.id) AS stored_item_count,
+		       s.created_at, s.updated_at
 		FROM sources s
 		JOIN platforms p ON p.name = s.platform
 		WHERE p.enabled = 1
@@ -640,6 +650,60 @@ func (s *Store) LatestPostUpdatedAt(ctx context.Context, filter PostFilter) (tim
 		return time.Time{}, fmt.Errorf("parse latest updated_at %q: %w", maxStr.String, err)
 	}
 	return t, nil
+}
+
+// CountPosts returns the total persisted posts matching filter (using the same visibility rules as ListPosts* queries).
+func (s *Store) CountPosts(ctx context.Context, filter PostFilter) (int, error) {
+	var count int
+	var err error
+	switch {
+	case filter.SourceID > 0:
+		err = s.db.QueryRowContext(ctx, `
+			SELECT COUNT(*) FROM source_posts WHERE source_id = ?
+		`, filter.SourceID).Scan(&count)
+	case filter.Platform != "":
+		err = s.db.QueryRowContext(ctx, `
+			SELECT COUNT(*)
+			FROM posts p
+			WHERE p.platform = ?
+			  AND EXISTS (
+				SELECT 1
+				FROM source_posts sp
+				JOIN sources s ON s.id = sp.source_id
+				JOIN platforms pl ON pl.name = s.platform
+				WHERE sp.post_id = p.id
+				  AND s.enabled = 1
+				  AND pl.enabled = 1
+			  )
+		`, filter.Platform).Scan(&count)
+	default:
+		err = s.db.QueryRowContext(ctx, `
+			SELECT COUNT(*)
+			FROM posts p
+			WHERE EXISTS (
+				SELECT 1
+				FROM source_posts sp
+				JOIN sources s ON s.id = sp.source_id
+				JOIN platforms pl ON pl.name = s.platform
+				WHERE sp.post_id = p.id
+				  AND s.enabled = 1
+				  AND pl.enabled = 1
+			)
+		`).Scan(&count)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("count posts: %w", err)
+	}
+	return count, nil
+}
+
+// CountSystemEvents returns the total number of stored system events.
+func (s *Store) CountSystemEvents(ctx context.Context) (int, error) {
+	var count int
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM system_events`).Scan(&count); err != nil {
+		return 0, fmt.Errorf("count system events: %w", err)
+	}
+	return count, nil
 }
 
 // GetResolvedURL looks up a cached unshortened URL if it is newer than maxAge.
@@ -994,7 +1058,7 @@ func scanSource(row rowScanner) (model.Source, error) {
 	if err := row.Scan(
 		&src.ID, &src.Platform, &src.Kind, &src.Title, &src.Slug, &src.Target, &src.SearchSort, &enabled,
 		&src.IntervalMinSec, &src.IntervalMaxSec, &lastPolled, &nextPoll,
-		&src.LastError, &src.LastItemCount, &createdStr, &updatedStr,
+		&src.LastError, &src.LastItemCount, &src.StoredItemCount, &createdStr, &updatedStr,
 	); err != nil {
 		return model.Source{}, err
 	}

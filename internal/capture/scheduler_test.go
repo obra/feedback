@@ -726,7 +726,7 @@ func TestSchedulerThreadsSSRAndDOMFallback(t *testing.T) {
 		}
 	})
 
-	t.Run("DOM fallback runs when zero JSON/SSR posts and records non-fatal warning", func(t *testing.T) {
+	t.Run("DOM fallback runs when zero JSON/SSR posts without setting last_error", func(t *testing.T) {
 		st := openCaptureTestStore(t)
 		reg := all.NewDefaultRegistry()
 
@@ -754,12 +754,50 @@ func TestSchedulerThreadsSSRAndDOMFallback(t *testing.T) {
 			t.Fatalf("count = %d, want 1", count)
 		}
 		updated, _ := st.GetSource(ctx, srcs[0].ID)
-		if updated.LastError != "using DOM fallback: no JSON payloads matched" {
-			t.Errorf("LastError = %q, want %q", updated.LastError, "using DOM fallback: no JSON payloads matched")
+		if updated.LastError != "" {
+			t.Errorf("LastError = %q, want empty", updated.LastError)
 		}
 		plat, _ := st.GetPlatform(ctx, model.PlatformX)
 		if plat.Status != model.StatusActive {
 			t.Errorf("platform status = %q, want active on DOM fallback", plat.Status)
+		}
+	})
+
+	t.Run("LinkedIn SDUI DOM fallback clears prior last_error and keeps platform Active", func(t *testing.T) {
+		st := openCaptureTestStore(t)
+		reg := all.NewDefaultRegistry()
+		_ = st.SetPlatformEnabled(ctx, model.PlatformLinkedIn, true)
+		srcs, _ := st.ListSources(ctx, model.PlatformLinkedIn)
+		_ = st.RecordSourcePoll(ctx, srcs[0].ID, time.Now().UTC().Add(-time.Hour), time.Now().UTC(), "using DOM fallback: no JSON payloads matched", 0)
+
+		br := &mockBrowser{
+			openFn: func(platform string, matcher func(url, mime string, status int) bool) (cdp.TabSession, error) {
+				return &mockTabSession{
+					pageInfo: cdp.PageInfo{URL: "https://www.linkedin.com/feed/?sortBy=date_posted", Title: "Feed | LinkedIn", BodySnippet: "Home"},
+					evalHandler: func(js string) (string, error) {
+						if strings.Contains(js, `update-card-`) {
+							return `[{"remote_id":"urn:li:activity:7534500001","author_handle":"brianelliott","author_name":"Brian Elliott","author_url":"https://www.linkedin.com/in/brianelliott/","body_text":"SDUI captured post","permalink":"https://www.linkedin.com/feed/update/urn:li:activity:7534500001/","published_at":"2h"}]`, nil
+						}
+						return "[]", nil
+					},
+				}, nil
+			},
+		}
+		sched := NewScheduler(st, reg, br, nil, nil, fastTestOptions())
+		count, err := sched.TriggerSource(ctx, srcs[0].ID)
+		if err != nil {
+			t.Fatalf("TriggerSource() error: %v", err)
+		}
+		if count != 1 {
+			t.Fatalf("count = %d, want 1", count)
+		}
+		updated, _ := st.GetSource(ctx, srcs[0].ID)
+		if updated.LastError != "" {
+			t.Errorf("LastError = %q, want empty", updated.LastError)
+		}
+		plat, _ := st.GetPlatform(ctx, model.PlatformLinkedIn)
+		if plat.Status != model.StatusActive || plat.LastError != "" {
+			t.Errorf("platform = %+v, want active with empty LastError", plat)
 		}
 	})
 }

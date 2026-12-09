@@ -38,7 +38,7 @@ func TestThreadsMetadataAndTargetURLs(t *testing.T) {
 		t.Fatalf("PreScrollJS = %q, want empty", js)
 	}
 
-	wantKinds := []string{"following", "mentions", "profile", "search"}
+	wantKinds := []string{"following", "mentions", "replies", "profile", "search"}
 	gotKinds := a.SourceKinds()
 	if len(gotKinds) != len(wantKinds) {
 		t.Fatalf("SourceKinds() = %v, want %v", gotKinds, wantKinds)
@@ -64,6 +64,11 @@ func TestThreadsMetadataAndTargetURLs(t *testing.T) {
 			name:    "mentions",
 			src:     model.Source{Kind: model.KindMentions},
 			wantURL: "https://www.threads.com/activity/mentions",
+		},
+		{
+			name:    "replies",
+			src:     model.Source{Kind: model.KindReplies},
+			wantURL: "https://www.threads.com/activity/replies",
 		},
 		{
 			name:    "profile with at",
@@ -151,7 +156,11 @@ func TestThreadsMatchResponse(t *testing.T) {
 	}{
 		{"https://www.threads.com/graphql/query", "application/json", 200, true},
 		{"https://threads.net/api/graphql", "application/json; charset=utf-8", 200, true},
-		{"https://www.threads.net/graphql/query?doc_id=123", "text/javascript; charset=utf-8", 200, false},
+		{"https://www.threads.net/graphql/query?doc_id=123", "text/javascript; charset=utf-8", 200, true},
+		{"https://www.threads.com/api/graphql", "text/javascript", 200, true},
+		{"https://www.threads.com/api/graphql", "application/x-javascript; charset=utf-8", 200, true},
+		{"https://www.threads.com/api/graphql", "", 200, true},
+		{"https://www.threads.com/api/graphql", "text/html; charset=utf-8", 200, false},
 		{"https://www.threads.com/graphql/query", "application/json", 401, false},
 		{"https://www.threads.com/following", "text/html", 200, false},
 		{"https://evil.example/graphql/query", "application/json", 200, false},
@@ -375,5 +384,135 @@ func TestThreadsDetectChallengeAndDOMFallback(t *testing.T) {
 	}
 	if len(posts) != 1 || posts[0].Platform != model.PlatformThreads || posts[0].RemoteID != "DDxDom01" {
 		t.Fatalf("ParseDOMFallback = %+v", posts)
+	}
+}
+
+func TestThreadsParseNotificationAndNDJSON(t *testing.T) {
+	a := threads.New()
+	srcMentions := model.Source{Platform: model.PlatformThreads, Kind: model.KindMentions}
+	srcReplies := model.Source{Platform: model.PlatformThreads, Kind: "replies"}
+
+	ssrNotifs := []byte(`{
+		"data": {
+			"notifications": {
+				"edges": [
+					{
+						"node": {
+							"__typename": "XDTTextAppNotification",
+							"timestamp": 1796787603,
+							"notif_name": "text_post_app_reply",
+							"title": {"text": "alice replied to your thread"},
+							"body": {"text": "Actual reply or mention text here!"},
+							"subtitle": {"text": "Fallback subtitle"},
+							"sender_users": {
+								"edges": [{
+									"node": {
+										"pk": "123",
+										"username": "alice",
+										"full_name": "Alice",
+										"profile_pic_url": "https://cdn.example/alice.jpg"
+									}
+								}]
+							},
+							"destination": "/@alice/post/Dgu_RqCCBvy",
+							"image_list": [
+								{"url": "https://cdn.example/img1.jpg"},
+								{"url": "https://cdn.example/img2.jpg"}
+							],
+							"ufi_media": {
+								"pk": "4038352274989187420",
+								"id": "4038352274989187420_123",
+								"code": "DgLG_98nwFc",
+								"taken_at": 1796787603,
+								"like_count": 4,
+								"user": {"pk": "123", "username": "alice"},
+								"image_versions2": {
+									"candidates": [{"url": "https://cdn.example/img1.jpg", "width": 800, "height": 600}]
+								},
+								"text_post_app_info": {
+									"is_reply": true,
+									"reply_to_post_id": "4038350000000000000"
+								}
+							}
+						}
+					},
+					{
+						"node": {
+							"__typename": "XDTTextAppNotification",
+							"pk": "notif-2",
+							"timestamp": 1796788000,
+							"notif_name": "text_post_app_mention",
+							"title": {"text": "carol mentioned you"},
+							"subtitle": {"text": "Mention body from subtitle"},
+							"sender_users": {
+								"edges": [{"node": {"pk": "456", "username": "carol", "full_name": "Carol"}}]
+							},
+							"destination": "/@carol/post/DguDest001"
+						}
+					},
+					{
+						"node": {
+							"__typename": "XDTTextAppNotification",
+							"pk": "notif-follow",
+							"timestamp": 1796788100,
+							"notif_name": "follow",
+							"title": {"text": "dave followed you"},
+							"destination": "/@dave"
+						}
+					}
+				]
+			}
+		}
+	}`)
+
+	res, err := a.ParseSSRBlob(srcReplies, ssrNotifs)
+	if err != nil {
+		t.Fatalf("ParseSSRBlob error: %v", err)
+	}
+	if len(res.Posts) != 2 {
+		t.Fatalf("len(Posts) = %d, want 2 (must not emit empty orphan ufi_media or follow notif): %+v", len(res.Posts), res.Posts)
+	}
+
+	p1 := res.Posts[0]
+	if p1.RemoteID != "4038352274989187420" || p1.BodyText != "Actual reply or mention text here!" {
+		t.Errorf("p1 RemoteID/BodyText = (%q, %q)", p1.RemoteID, p1.BodyText)
+	}
+	if p1.AuthorHandle != "alice" || p1.AuthorName != "Alice" || p1.AuthorAvatarURL != "https://cdn.example/alice.jpg" {
+		t.Errorf("p1 author = (%q, %q, %q)", p1.AuthorHandle, p1.AuthorName, p1.AuthorAvatarURL)
+	}
+	if p1.Permalink != "https://www.threads.com/@alice/post/DgLG_98nwFc" {
+		t.Errorf("p1 Permalink = %q", p1.Permalink)
+	}
+	if !p1.PublishedAt.Equal(time.Unix(1796787603, 0).UTC()) {
+		t.Errorf("p1 PublishedAt = %v", p1.PublishedAt)
+	}
+	if !p1.IsReply || p1.InReplyToID != "4038350000000000000" {
+		t.Errorf("p1 reply fields = (IsReply=%v, InReplyToID=%q)", p1.IsReply, p1.InReplyToID)
+	}
+	if p1.Metrics.Likes != 4 {
+		t.Errorf("p1 Likes = %d, want 4", p1.Metrics.Likes)
+	}
+	if len(p1.Media) != 2 || p1.Media[0].SourceURL != "https://cdn.example/img1.jpg" || p1.Media[1].SourceURL != "https://cdn.example/img2.jpg" {
+		t.Errorf("p1 Media = %+v", p1.Media)
+	}
+
+	p2 := res.Posts[1]
+	if p2.RemoteID != "notif-2" || p2.BodyText != "Mention body from subtitle" || p2.AuthorHandle != "carol" || p2.AuthorName != "Carol" || p2.Permalink != "https://www.threads.com/@carol/post/DguDest001" {
+		t.Errorf("p2 mismatch: %+v", p2)
+	}
+
+	// XSSI prefix + NDJSON stream from /api/graphql text/javascript response.
+	ndjson := []byte("for (;;);\n" +
+		`{"thread_items":[{"post":{"pk":"801","code":"ND1","taken_at":1765225000,"user":{"username":"u1"},"caption":{"text":"Line 1 with for (;;); inside text"}}}]}` + "\n" +
+		`{"thread_items":[{"post":{"pk":"802","code":"ND2","taken_at":1765225060,"user":{"username":"u2"},"caption":{"text":"Line 2"}}}]}` + "\n")
+	ndRes, err := a.ParseResponse(srcMentions, "https://www.threads.com/api/graphql", ndjson)
+	if err != nil {
+		t.Fatalf("ParseResponse(NDJSON) error: %v", err)
+	}
+	if len(ndRes.Posts) != 2 || ndRes.Posts[0].RemoteID != "801" || ndRes.Posts[1].RemoteID != "802" {
+		t.Fatalf("ParseResponse(NDJSON) Posts = %+v", ndRes.Posts)
+	}
+	if ndRes.Posts[0].BodyText != "Line 1 with for (;;); inside text" {
+		t.Errorf("NDJSON text mangled: %q", ndRes.Posts[0].BodyText)
 	}
 }

@@ -1,6 +1,8 @@
 package linkedin
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/obra/feedback/internal/adapters"
 	"github.com/obra/feedback/internal/model"
@@ -97,7 +100,9 @@ func (a *Adapter) MatchResponse(reqURL, mimeType string, status int) bool {
 	return strings.HasPrefix(p, "/voyager/api/graphql") ||
 		strings.HasPrefix(p, "/voyager/api/feed/updates") ||
 		strings.HasPrefix(p, "/voyager/api/voyagerFeedDash") ||
-		strings.HasPrefix(p, "/voyager/api/identity/dash/")
+		strings.HasPrefix(p, "/voyager/api/identity/dash/") ||
+		strings.HasPrefix(p, "/voyager/api/voyagerIdentityDashNotificationCards") ||
+		strings.HasPrefix(p, "/voyager/api/voyagerNotificationsDash")
 }
 
 func (a *Adapter) ParseResponse(src model.Source, reqURL string, body []byte) (adapters.ParseResult, error) {
@@ -152,7 +157,7 @@ func (a *Adapter) ParseResponse(src model.Source, reqURL string, body []byte) (a
 	}
 
 	for _, item := range asSlice(root["elements"]) {
-		if m := asMap(item); m != nil && looksLikeUpdate(m) {
+		if m := asMap(item); m != nil && (looksLikeUpdate(m) || looksLikeNotificationCard(m)) {
 			candidates = append(candidates, m)
 		}
 	}
@@ -163,7 +168,13 @@ func (a *Adapter) ParseResponse(src model.Source, reqURL string, body []byte) (a
 	now := time.Now().UTC()
 	collectPosts := func(items []map[string]any) {
 		for _, cand := range items {
-			p, ok := parseUpdate(cand, urnMap, now, map[string]bool{})
+			var p model.CapturedPost
+			var ok bool
+			if looksLikeNotificationCard(cand) {
+				p, ok = parseNotificationCard(cand, urnMap)
+			} else {
+				p, ok = parseUpdate(cand, urnMap, now, map[string]bool{})
+			}
 			if !ok || p.RemoteID == "" {
 				continue
 			}
@@ -180,7 +191,7 @@ func (a *Adapter) ParseResponse(src model.Source, reqURL string, body []byte) (a
 		var fallback []map[string]any
 		for _, item := range included {
 			m := asMap(item)
-			if m == nil || !looksLikeUpdate(m) {
+			if m == nil || (!looksLikeUpdate(m) && !looksLikeNotificationCard(m)) {
 				continue
 			}
 			urn := firstNonEmpty(asString(m["entityUrn"]), asString(m["urn"]))
@@ -266,42 +277,161 @@ func (a *Adapter) DetectChallenge(pageURL, title, bodySnippet string) (adapters.
 
 func (a *Adapter) DOMFallbackJS(src model.Source) string {
 	return `(() => {
-  const nodes = document.querySelectorAll('[data-urn^="urn:li:activity:"], [data-id^="urn:li:activity:"]');
+  const nodes = document.querySelectorAll('[role="listitem"][componentkey^="update-card-"], [data-urn^="urn:li:activity:"], [data-id^="urn:li:activity:"]');
   const out = [];
   const seen = new Set();
+  const urnRe = /urn:li:(?:activity|ugcPost|share):[0-9]+/;
+  const relRe = /(?:^|[\s\u2022\u00b7|])(\d+\s*(?:yr|mo|s|m|h|d|w))(?=$|[\s\u2022\u00b7|])/i;
+  function hashText(str) {
+    let h = 2166136261;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return "sdui-" + (h >>> 0).toString(16);
+  }
+  function cleanAuthorName(raw) {
+    if (!raw) return "";
+    const s = raw.trim();
+    const m = s.match(/^View\s+(.+?)(?:[\u2019']s?\s+profile)$/i);
+    if (m && m[1]) return m[1].trim();
+    return s.split("\n")[0].replace(/\s*[\u2022\u00b7].*$/, "").trim();
+  }
   for (const el of nodes) {
-    const urn = el.getAttribute("data-urn") || el.getAttribute("data-id") || "";
-    if (!urn || seen.has(urn)) continue;
-    seen.add(urn);
-    const actorLink = el.querySelector('a[href*="/in/"], a[href*="/company/"]');
+    if (el.querySelector('[data-testid="share-box"], .share-box-feed-entry__trigger')) continue;
+    const ck = el.getAttribute("componentkey") || "";
+    let urn = el.getAttribute("data-urn") || el.getAttribute("data-id") || "";
+    if (!urn && ck) {
+      const cm = ck.match(urnRe);
+      if (cm) urn = cm[0];
+    }
+    if (!urn) {
+      const hm = (el.innerHTML || "").match(urnRe);
+      if (hm) urn = hm[0];
+    }
+    let linkPerm = "";
+    for (const pl of el.querySelectorAll('a[href*="/feed/update/"], a[href*="/posts/"]')) {
+      const rawHref = pl.getAttribute("href") || "";
+      let decoded = rawHref;
+      try { decoded = decodeURIComponent(rawHref); } catch (_e) {}
+      const lm = decoded.match(urnRe);
+      if (lm && !urn) urn = lm[0];
+      if (!linkPerm && pl.href) linkPerm = pl.href.split("?")[0];
+      if (!urn) {
+        const pm = rawHref.match(/-(activity|ugcPost|share)-(\d+)/i);
+        if (pm) {
+          const kind = pm[1].toLowerCase() === "ugcpost" ? "ugcPost" : pm[1].toLowerCase();
+          urn = "urn:li:" + kind + ":" + pm[2];
+        }
+      }
+    }
+    const sduiTextEl = el.querySelector('[data-testid="expandable-text-box"]');
+    const legacyTextEl = el.querySelector('.update-components-text, .feed-shared-update-v2__description');
+    const bodyText = sduiTextEl ? (sduiTextEl.textContent || "").trim() : (legacyTextEl ? (legacyTextEl.innerText || "").trim() : "");
+    const actorLinks = Array.from(el.querySelectorAll('a[href*="/in/"], a[href*="/company/"]')).filter((a) => !sduiTextEl || !sduiTextEl.contains(a));
+    const actorLink = actorLinks[0] || null;
     const authorURL = actorLink ? actorLink.href.split("?")[0] : "";
     let authorHandle = "";
     const hm = authorURL.match(/\/(?:in|company)\/([^/?#]+)/);
     if (hm) authorHandle = hm[1];
     const actorNameEl = el.querySelector('.update-components-actor__name span[aria-hidden="true"], .feed-shared-actor__name');
-    const authorName = actorNameEl ? (actorNameEl.innerText || "").trim() : authorHandle;
-    const textEl = el.querySelector('.update-components-text, .feed-shared-update-v2__description');
-    const bodyText = textEl ? (textEl.innerText || "").trim() : "";
-    const timeEl = el.querySelector('.update-components-actor__sub-description span[aria-hidden="true"], time');
-    const publishedAt = timeEl ? (timeEl.getAttribute("datetime") || (timeEl.innerText || "").trim()) : "";
+    let authorName = actorNameEl ? (actorNameEl.innerText || "").trim() : "";
+    if (!authorName) {
+      for (const a of actorLinks) {
+        const txt = cleanAuthorName(a.innerText || "");
+        if (txt) { authorName = txt; break; }
+        const aria = cleanAuthorName(a.getAttribute("aria-label") || "");
+        if (aria) { authorName = aria; break; }
+      }
+    }
+    if (!authorName) authorName = authorHandle;
+    let remoteID = urn;
+    if (!remoteID && ck) {
+      const stripped = ck.replace(/^update-card-(?:focus-?)?/, "").replace(/[-_]?FeedType_.*$/, "").replace(/^[-_]+|[-_]+$/g, "");
+      if (stripped) remoteID = stripped;
+    }
     const media = [];
+    const seenMedia = new Set();
+    function addMedia(src, alt, isVid) {
+      if (!src || seenMedia.has(src)) return;
+      seenMedia.add(src);
+      media.push({ kind: isVid ? "video_poster" : "image", source_url: src, alt_text: alt || "" });
+    }
     for (const img of el.querySelectorAll('.update-components-image img[src], .feed-shared-image img[src]')) {
-      media.push({ kind: "image", source_url: img.src, alt_text: img.alt || "" });
+      addMedia(img.src, img.alt || "", false);
+    }
+    for (const img of el.querySelectorAll("img[src]")) {
+      const src = img.src || "";
+      const low = src.toLowerCase();
+      if (!src || low.includes("profile-displayphoto") || low.includes("company-logo")) continue;
+      if ((img.naturalWidth || 0) >= 200) {
+        const isVid = low.includes("videocover") || low.includes("playlist/vid");
+        addMedia(src, img.alt || "", isVid);
+      }
     }
     for (const vid of el.querySelectorAll("video[poster]")) {
-      if (vid.poster) media.push({ kind: "video_poster", source_url: vid.poster });
+      if (vid.poster) addMedia(vid.poster, "", true);
     }
+    if (!remoteID && (authorHandle || bodyText || media.length > 0)) {
+      remoteID = hashText((authorHandle || authorName) + "|" + (bodyText.slice(0, 120) || (media[0] && media[0].source_url) || ""));
+    }
+    if (!remoteID || seen.has(remoteID)) continue;
     const outbound = [];
-    for (const a of el.querySelectorAll('.update-components-article a[href^="http"], .update-components-text a[href^="http"]')) {
-      outbound.push({ raw_url: a.href, resolved_url: a.href });
+    const seenOut = new Set();
+    function addOut(rawUrl, resUrl) {
+      const key = resUrl || rawUrl;
+      if (!key || seenOut.has(key)) return;
+      seenOut.add(key);
+      outbound.push({ raw_url: rawUrl, resolved_url: resUrl });
     }
+    for (const a of el.querySelectorAll('a[href*="/safety/go/"], a[href^="http"]')) {
+      const rawHref = a.href || a.getAttribute("href") || "";
+      if (!rawHref) continue;
+      try {
+        const u = new URL(rawHref, "https://www.linkedin.com");
+        if (u.pathname.includes("/safety/go")) {
+          const target = u.searchParams.get("url");
+          if (target && /^https?:\/\//i.test(target)) {
+            addOut(rawHref, target);
+          }
+          continue;
+        }
+        const host = u.hostname.toLowerCase();
+        if ((u.protocol === "http:" || u.protocol === "https:") && host !== "linkedin.com" && !host.endsWith(".linkedin.com")) {
+          addOut(rawHref, u.href);
+        }
+      } catch (_e) {}
+    }
+    for (const a of el.querySelectorAll('.update-components-article a[href^="http"], .update-components-text a[href^="http"]')) {
+      addOut(a.href, a.href);
+    }
+    if (!bodyText && media.length === 0 && outbound.length === 0) continue;
+    seen.add(remoteID);
+    let publishedAt = "";
+    const timeEl = el.querySelector('.update-components-actor__sub-description span[aria-hidden="true"], time');
+    if (timeEl) {
+      publishedAt = timeEl.getAttribute("datetime") || (timeEl.innerText || "").trim();
+    }
+    if (!publishedAt) {
+      for (const node of el.querySelectorAll("p, span")) {
+        if (sduiTextEl && sduiTextEl.contains(node)) continue;
+        const txt = (node.textContent || "").trim();
+        if (!txt || txt.length > 40) continue;
+        const tm = txt.match(relRe);
+        if (tm && tm[1]) {
+          publishedAt = tm[1].replace(/\s+/g, "");
+          break;
+        }
+      }
+    }
+    const permalink = urn ? ("https://www.linkedin.com/feed/update/" + urn + "/") : (linkPerm || "https://www.linkedin.com/feed/");
     out.push({
-      remote_id: urn,
+      remote_id: remoteID,
       author_handle: authorHandle,
       author_name: authorName,
       author_url: authorURL,
       body_text: bodyText,
-      permalink: "https://www.linkedin.com/feed/update/" + urn + "/",
+      permalink: permalink,
       published_at: publishedAt,
       media: media,
       outbound_urls: outbound
@@ -353,6 +483,14 @@ func (a *Adapter) ParseDOMFallback(src model.Source, rawJSON []byte) ([]model.Ca
 		if urn == "" {
 			urn = extractActivityURN(it.Permalink)
 		}
+		handle := strings.TrimSpace(it.AuthorHandle)
+		if handle == "" && it.AuthorURL != "" {
+			handle = extractSlugFromAuthorURL(it.AuthorURL)
+		}
+		authorName := firstNonEmpty(strings.TrimSpace(it.AuthorName), handle)
+		if urn == "" && (handle != "" || authorName != "" || strings.TrimSpace(it.BodyText) != "") {
+			urn = deterministicDOMID(firstNonEmpty(handle, authorName), it.BodyText)
+		}
 		if urn == "" {
 			continue
 		}
@@ -361,16 +499,16 @@ func (a *Adapter) ParseDOMFallback(src model.Source, rawJSON []byte) ([]model.Ca
 		}
 		seen[urn] = struct{}{}
 
-		handle := strings.TrimSpace(it.AuthorHandle)
-		if handle == "" && it.AuthorURL != "" {
-			handle = extractSlugFromAuthorURL(it.AuthorURL)
-		}
-		authorName := firstNonEmpty(strings.TrimSpace(it.AuthorName), handle)
 		permalink := strings.TrimSpace(it.Permalink)
 		if permalink == "" {
-			permalink = fmt.Sprintf("https://www.linkedin.com/feed/update/%s/", urn)
+			if strings.HasPrefix(urn, "urn:li:") {
+				permalink = fmt.Sprintf("https://www.linkedin.com/feed/update/%s/", urn)
+			} else {
+				permalink = "https://www.linkedin.com/feed/"
+			}
 		}
 		pubAt := parseFlexibleTime(it.PublishedAt, now)
+		outbound := normalizeDOMOutbound(it.OutboundURLs)
 
 		out = append(out, model.CapturedPost{
 			Platform:         model.PlatformLinkedIn,
@@ -384,7 +522,7 @@ func (a *Adapter) ParseDOMFallback(src model.Source, rawJSON []byte) ([]model.Ca
 			Permalink:        permalink,
 			PublishedAt:      pubAt,
 			Media:            it.Media,
-			OutboundURLs:     it.OutboundURLs,
+			OutboundURLs:     outbound,
 		})
 	}
 	return out, nil
@@ -474,7 +612,7 @@ func collectInlineUpdates(v any, out *[]map[string]any) {
 	case map[string]any:
 		if elems := asSlice(node["elements"]); len(elems) > 0 {
 			for _, item := range elems {
-				if m := asMap(item); m != nil && looksLikeUpdate(m) {
+				if m := asMap(item); m != nil && (looksLikeUpdate(m) || looksLikeNotificationCard(m)) {
 					*out = append(*out, m)
 				}
 			}
@@ -504,6 +642,292 @@ func looksLikeUpdate(m map[string]any) bool {
 		return hasComm || hasActor || hasActorPtr || hasReshare || hasResharePtr
 	}
 	return false
+}
+
+func looksLikeNotificationCard(m map[string]any) bool {
+	return asString(m["$type"]) == "com.linkedin.voyager.dash.identity.notifications.Card"
+}
+
+func parseNotificationCard(card map[string]any, urnMap map[string]map[string]any) (model.CapturedPost, bool) {
+	if card == nil {
+		return model.CapturedPost{}, false
+	}
+
+	var actionTarget string
+	if ca := asMap(card["cardAction"]); ca != nil {
+		actionTarget = strings.TrimSpace(asString(ca["actionTarget"]))
+	}
+	decodedAction := unescapeLinkedInAction(actionTarget)
+
+	remoteID := firstNonEmpty(
+		extractActivityURN(decodedAction),
+		extractActivityURN(asString(card["objectUrn"])),
+		extractActivityURN(asString(card["entityUrn"])),
+		asString(card["objectUrn"]),
+		asString(card["entityUrn"]),
+	)
+	if remoteID == "" {
+		return model.CapturedPost{}, false
+	}
+
+	var bodyParts []string
+	if h := strings.TrimSpace(extractCardText(card["headline"])); h != "" {
+		bodyParts = append(bodyParts, h)
+	}
+	for _, t := range extractCardTextSlice(card["contentPrimaryText"]) {
+		if s := strings.TrimSpace(t); s != "" {
+			bodyParts = append(bodyParts, s)
+		}
+	}
+	bodyText := strings.Join(bodyParts, "\n\n")
+
+	var authorName, authorHandle, authorURL, avatarURL string
+	if hi := resolveField(card, "headerImage", urnMap); hi != nil {
+		navTarget := strings.TrimSpace(asString(hi["actionTarget"]))
+		if nav := asMap(hi["navigationContext"]); nav != nil && navTarget == "" {
+			navTarget = strings.TrimSpace(asString(nav["actionTarget"]))
+		}
+		if navTarget != "" {
+			if strings.HasPrefix(navTarget, "/") {
+				navTarget = "https://www.linkedin.com" + navTarget
+			}
+			authorURL = cleanActorURL(navTarget)
+			authorHandle = extractSlugFromAuthorURL(authorURL)
+		}
+		avatarURL = extractActorAvatar(hi)
+		authorName = strings.TrimSpace(asString(hi["accessibilityText"]))
+
+		for _, attr := range asSlice(hi["attributes"]) {
+			am := asMap(attr)
+			if am == nil {
+				continue
+			}
+			prof := resolveField(am, "miniProfile", urnMap)
+			if prof == nil {
+				prof = resolveField(am, "profile", urnMap)
+			}
+			if prof == nil {
+				if dd := asMap(am["detailData"]); dd != nil {
+					prof = resolveField(dd, "profile", urnMap)
+					if prof == nil {
+						prof = resolveField(dd, "miniProfile", urnMap)
+					}
+				}
+			}
+			if prof != nil {
+				pName := strings.TrimSpace(firstNonEmpty(
+					strings.TrimSpace(asString(prof["firstName"])+" "+asString(prof["lastName"])),
+					extractCardText(prof["name"]),
+				))
+				if pName != "" && authorName == "" {
+					authorName = pName
+				}
+				if pubID := strings.TrimSpace(asString(prof["publicIdentifier"])); pubID != "" && authorHandle == "" {
+					authorHandle = pubID
+					if authorURL == "" {
+						authorURL = "https://www.linkedin.com/in/" + pubID + "/"
+					}
+				}
+			}
+		}
+	}
+	authorName = firstNonEmpty(authorName, authorHandle, "LinkedIn")
+	if authorHandle == "" {
+		authorHandle = sanitizeHandle(authorName)
+	}
+
+	permalink := buildCardPermalink(decodedAction, remoteID)
+
+	var pubAt time.Time
+	if ms := asInt64(card["publishedAt"]); ms > 0 {
+		pubAt = time.UnixMilli(ms).UTC()
+	}
+
+	var metrics model.PostMetrics
+	if counts := resolveField(card, "socialActivityCounts", urnMap); counts != nil {
+		metrics = model.PostMetrics{
+			Likes:   asInt(counts["numLikes"]),
+			Replies: asInt(counts["numComments"]),
+			Reposts: asInt(counts["numShares"]),
+		}
+	}
+
+	var media []model.MediaRef
+	for _, item := range asSlice(card["contentImages"]) {
+		im := asMap(item)
+		if im == nil {
+			continue
+		}
+		alt := asString(im["accessibilityText"])
+		for _, attr := range asSlice(im["attributes"]) {
+			am := asMap(attr)
+			if am == nil {
+				continue
+			}
+			if src, w, h := extractVectorImage(asMap(am["vectorImage"])); src != "" {
+				media = append(media, model.MediaRef{
+					Kind:      "image",
+					SourceURL: src,
+					AltText:   alt,
+					Width:     w,
+					Height:    h,
+				})
+			}
+		}
+	}
+
+	var outbound []model.OutboundURL
+	seenURL := make(map[string]struct{})
+	for _, match := range textURLRe.FindAllString(bodyText, -1) {
+		cleaned := strings.TrimRight(match, ".,;:!?)")
+		if _, dup := seenURL[cleaned]; dup {
+			continue
+		}
+		seenURL[cleaned] = struct{}{}
+		outbound = append(outbound, model.OutboundURL{RawURL: cleaned, ResolvedURL: cleaned})
+	}
+
+	if bodyText == "" && len(outbound) == 0 && len(media) == 0 {
+		return model.CapturedPost{}, false
+	}
+
+	rawBytes, _ := json.Marshal(card)
+	return model.CapturedPost{
+		Platform:        model.PlatformLinkedIn,
+		RemoteID:        remoteID,
+		AuthorHandle:    authorHandle,
+		AuthorName:      authorName,
+		AuthorURL:       authorURL,
+		AuthorAvatarURL: avatarURL,
+		BodyText:        bodyText,
+		Permalink:       permalink,
+		PublishedAt:     pubAt,
+		OutboundURLs:    outbound,
+		Media:           media,
+		Metrics:         metrics,
+		RawJSON:         string(rawBytes),
+	}, true
+}
+
+func extractCardText(v any) string {
+	if m := asMap(v); m != nil {
+		return asString(m["text"])
+	}
+	return asString(v)
+}
+
+func extractCardTextSlice(v any) []string {
+	switch x := v.(type) {
+	case []any:
+		var out []string
+		for _, item := range x {
+			if s := extractCardText(item); strings.TrimSpace(s) != "" {
+				out = append(out, s)
+			}
+		}
+		return out
+	default:
+		if s := extractCardText(v); strings.TrimSpace(s) != "" {
+			return []string{s}
+		}
+		return nil
+	}
+}
+
+func unescapeLinkedInAction(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	pathPart, queryPart, hasQuery := strings.Cut(raw, "?")
+	if unescaped, err := url.PathUnescape(pathPart); err == nil {
+		pathPart = unescaped
+	}
+	if hasQuery {
+		return pathPart + "?" + queryPart
+	}
+	return pathPart
+}
+
+func buildCardPermalink(actionTarget, remoteID string) string {
+	if actionTarget != "" {
+		low := strings.ToLower(actionTarget)
+		if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") {
+			return actionTarget
+		}
+		if strings.HasPrefix(actionTarget, "/") {
+			return "https://www.linkedin.com" + actionTarget
+		}
+		return "https://www.linkedin.com/" + actionTarget
+	}
+	if strings.HasPrefix(remoteID, "urn:li:") {
+		return fmt.Sprintf("https://www.linkedin.com/feed/update/%s/", remoteID)
+	}
+	return "https://www.linkedin.com/notifications/"
+}
+
+func deterministicDOMID(author, bodyText string) string {
+	snippet := strings.TrimSpace(bodyText)
+	if utf8.RuneCountInString(snippet) > 120 {
+		runes := []rune(snippet)
+		snippet = string(runes[:120])
+	}
+	sum := sha256.Sum256([]byte(strings.TrimSpace(author) + "\x00" + snippet))
+	return "sdui-" + hex.EncodeToString(sum[:8])
+}
+
+func normalizeDOMOutbound(list []model.OutboundURL) []model.OutboundURL {
+	if len(list) == 0 {
+		return list
+	}
+	out := make([]model.OutboundURL, 0, len(list))
+	seen := make(map[string]struct{}, len(list))
+	for _, item := range list {
+		raw := strings.TrimSpace(item.RawURL)
+		res := strings.TrimSpace(item.ResolvedURL)
+		cand := firstNonEmpty(res, raw)
+		if cand == "" {
+			continue
+		}
+		if unwrapped := unwrapSafetyGo(cand); unwrapped != "" {
+			res = unwrapped
+		} else if res == "" {
+			res = raw
+		}
+		if raw == "" {
+			raw = res
+		}
+		if _, dup := seen[res]; dup {
+			continue
+		}
+		seen[res] = struct{}{}
+		item.RawURL = raw
+		item.ResolvedURL = res
+		out = append(out, item)
+	}
+	return out
+}
+
+func unwrapSafetyGo(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	if u.Host != "" && !isLinkedInHost(u.Hostname()) {
+		return ""
+	}
+	if !strings.Contains(u.Path, "/safety/go") {
+		return ""
+	}
+	target := strings.TrimSpace(u.Query().Get("url"))
+	if target == "" {
+		return ""
+	}
+	tu, err := url.Parse(target)
+	if err != nil || (strings.ToLower(tu.Scheme) != "http" && strings.ToLower(tu.Scheme) != "https") {
+		return ""
+	}
+	return target
 }
 
 func parseUpdate(u map[string]any, urnMap map[string]map[string]any, now time.Time, visited map[string]bool) (model.CapturedPost, bool) {

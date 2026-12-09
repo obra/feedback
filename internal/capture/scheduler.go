@@ -22,7 +22,6 @@ import (
 
 const (
 	globalPausedSettingKey     = "global_paused"
-	domFallbackWarning         = "using DOM fallback: no JSON payloads matched"
 	defaultNetworkQuietFor     = 500 * time.Millisecond
 	defaultNetworkMaxWait      = 15 * time.Second
 	defaultGraceSuppressWindow = 5 * time.Second
@@ -532,7 +531,6 @@ func (s *Scheduler) captureSourceLocked(ctx context.Context, src model.Source) (
 		}
 	}
 
-	warningErr := ""
 	if len(capturedPosts) == 0 {
 		if info, infoErr := tab.CurrentPageInfo(visitCtx); infoErr == nil {
 			if kind, reason := adapter.DetectChallenge(info.URL, info.Title, info.BodySnippet); kind != adapters.ChallengeNone {
@@ -546,7 +544,6 @@ func (s *Scheduler) captureSourceLocked(ctx context.Context, src model.Source) (
 			if raw, derr := tab.EvalString(visitCtx, domJS); derr == nil && strings.TrimSpace(raw) != "" {
 				if domPosts, perr := adapter.ParseDOMFallback(src, []byte(raw)); perr == nil && len(domPosts) > 0 {
 					appendUnique(domPosts)
-					warningErr = domFallbackWarning
 				}
 			}
 		}
@@ -611,7 +608,7 @@ func (s *Scheduler) captureSourceLocked(ctx context.Context, src model.Source) (
 		return savedCount, err
 	}
 	nextPoll := computeNextPoll(now, src.IntervalMinSec, src.IntervalMaxSec)
-	if err := s.store.RecordSourcePoll(ctx, src.ID, now, nextPoll, warningErr, savedCount); err != nil {
+	if err := s.store.RecordSourcePoll(ctx, src.ID, now, nextPoll, "", savedCount); err != nil {
 		return savedCount, err
 	}
 	return savedCount, nil

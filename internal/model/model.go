@@ -21,6 +21,7 @@ const (
 const (
 	KindFollowing = "following"
 	KindMentions  = "mentions"
+	KindReplies   = "replies"
 	KindBookmarks = "bookmarks"
 	KindList      = "list"
 	KindProfile   = "profile"
@@ -41,22 +42,23 @@ type Platform struct {
 
 // Source represents a configured feed, profile, list, or saved search on a platform.
 type Source struct {
-	ID             int64      `json:"id"`
-	Platform       string     `json:"platform"`
-	Kind           string     `json:"kind"`
-	Title          string     `json:"title"`
-	Slug           string     `json:"slug"`
-	Target         string     `json:"target"`
-	SearchSort     string     `json:"search_sort,omitempty"`
-	Enabled        bool       `json:"enabled"`
-	IntervalMinSec int        `json:"interval_min_sec"`
-	IntervalMaxSec int        `json:"interval_max_sec"`
-	LastPolledAt   *time.Time `json:"last_polled_at,omitempty"`
-	NextPollAt     *time.Time `json:"next_poll_at,omitempty"`
-	LastError      string     `json:"last_error,omitempty"`
-	LastItemCount  int        `json:"last_item_count"`
-	CreatedAt      time.Time  `json:"created_at"`
-	UpdatedAt      time.Time  `json:"updated_at"`
+	ID              int64      `json:"id"`
+	Platform        string     `json:"platform"`
+	Kind            string     `json:"kind"`
+	Title           string     `json:"title"`
+	Slug            string     `json:"slug"`
+	Target          string     `json:"target"`
+	SearchSort      string     `json:"search_sort,omitempty"`
+	Enabled         bool       `json:"enabled"`
+	IntervalMinSec  int        `json:"interval_min_sec"`
+	IntervalMaxSec  int        `json:"interval_max_sec"`
+	LastPolledAt    *time.Time `json:"last_polled_at,omitempty"`
+	NextPollAt      *time.Time `json:"next_poll_at,omitempty"`
+	LastError       string     `json:"last_error,omitempty"`
+	LastItemCount   int        `json:"last_item_count"`
+	StoredItemCount int        `json:"stored_item_count"`
+	CreatedAt       time.Time  `json:"created_at"`
+	UpdatedAt       time.Time  `json:"updated_at"`
 }
 
 // QuotedPost represents an embedded/quoted social post inside a post.

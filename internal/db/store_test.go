@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"strings"
@@ -96,8 +97,8 @@ func TestOpenPragmasSeedsAndReopenIdempotence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListSources: %v", err)
 	}
-	if len(allSources) != 7 {
-		t.Fatalf("len(starter sources) = %d, want 7", len(allSources))
+	if len(allSources) != 8 {
+		t.Fatalf("len(starter sources) = %d, want 8", len(allSources))
 	}
 	for _, want := range []struct{ p, s string }{
 		{model.PlatformX, "following"},
@@ -105,6 +106,7 @@ func TestOpenPragmasSeedsAndReopenIdempotence(t *testing.T) {
 		{model.PlatformX, "bookmarks"},
 		{model.PlatformThreads, "following"},
 		{model.PlatformThreads, "mentions"},
+		{model.PlatformThreads, "replies"},
 		{model.PlatformLinkedIn, "following"},
 		{model.PlatformLinkedIn, "mentions"},
 	} {
@@ -115,6 +117,14 @@ func TestOpenPragmasSeedsAndReopenIdempotence(t *testing.T) {
 		if src.Kind != want.s {
 			t.Errorf("%s/%s kind = %q, want %q", want.p, want.s, src.Kind, want.s)
 		}
+	}
+
+	repliesSrc, err := st.GetSourceBySlug(ctx, model.PlatformThreads, "replies")
+	if err != nil {
+		t.Fatalf("get threads/replies: %v", err)
+	}
+	if repliesSrc.Title != "Threads Replies" || !repliesSrc.Enabled || repliesSrc.IntervalMinSec != 600 || repliesSrc.IntervalMaxSec != 1200 {
+		t.Errorf("unexpected threads/replies starter source: %+v", repliesSrc)
 	}
 
 	// Delete one starter source and reopen DB to verify idempotence.
@@ -142,6 +152,159 @@ func TestOpenPragmasSeedsAndReopenIdempotence(t *testing.T) {
 	}
 	if _, err := st2.GetSourceBySlug(ctx, model.PlatformX, "bookmarks"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("deleted starter source came back on reopen: err=%v", err)
+	}
+}
+
+func TestThreadsRepliesUpgradeSeedingIdempotence(t *testing.T) {
+	ctx := context.Background()
+	st, path := openTestStore(t)
+
+	// Simulate an existing pre-upgrade DB: starter_sources_seeded='1', no threads/replies row, no threads_replies_seeded setting.
+	if replies, err := st.GetSourceBySlug(ctx, model.PlatformThreads, "replies"); err == nil {
+		if err := st.DeleteSource(ctx, replies.ID); err != nil {
+			t.Fatalf("DeleteSource(replies): %v", err)
+		}
+	}
+	if _, err := st.db.ExecContext(ctx, `DELETE FROM settings WHERE key = 'threads_replies_seeded'`); err != nil {
+		t.Fatalf("delete threads_replies_seeded setting: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Reopen DB -> Threads Replies should be seeded automatically once.
+	st2, err := Open(path)
+	if err != nil {
+		t.Fatalf("re-Open(%q): %v", path, err)
+	}
+	replies2, err := st2.GetSourceBySlug(ctx, model.PlatformThreads, "replies")
+	if err != nil {
+		_ = st2.Close()
+		t.Fatalf("expected threads/replies seeded on upgrade: %v", err)
+	}
+	if replies2.Kind != "replies" || replies2.Title != "Threads Replies" || !replies2.Enabled || replies2.IntervalMinSec != 600 || replies2.IntervalMaxSec != 1200 {
+		t.Errorf("upgraded threads/replies mismatch: %+v", replies2)
+	}
+	flag, ok, err := st2.GetSetting(ctx, "threads_replies_seeded")
+	if err != nil || !ok || flag != "1" {
+		t.Errorf("threads_replies_seeded = (%q, %v, %v), want (\"1\", true, nil)", flag, ok, err)
+	}
+
+	// Delete threads/replies and reopen -> must NOT recreate it.
+	if err := st2.DeleteSource(ctx, replies2.ID); err != nil {
+		t.Fatalf("DeleteSource after upgrade: %v", err)
+	}
+	if err := st2.Close(); err != nil {
+		t.Fatalf("Close st2: %v", err)
+	}
+	st3, err := Open(path)
+	if err != nil {
+		t.Fatalf("re-Open st3: %v", err)
+	}
+	defer st3.Close()
+	if _, err := st3.GetSourceBySlug(ctx, model.PlatformThreads, "replies"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("deleted threads/replies came back on reopen: err=%v", err)
+	}
+}
+
+func TestSourceStoredItemCountAcrossQueries(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	following, err := st.GetSourceBySlug(ctx, model.PlatformX, "following")
+	if err != nil {
+		t.Fatalf("get x/following: %v", err)
+	}
+	mentions, err := st.GetSourceBySlug(ctx, model.PlatformX, "mentions")
+	if err != nil {
+		t.Fatalf("get x/mentions: %v", err)
+	}
+
+	t0 := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	for i, rid := range []string{"s1", "s2", "s3"} {
+		p, err := st.UpsertPost(ctx, model.Post{
+			Platform:     model.PlatformX,
+			RemoteID:     rid,
+			AuthorHandle: "alice",
+			BodyText:     "post " + rid,
+			Permalink:    "https://x.com/alice/status/" + rid,
+			PublishedAt:  t0.Add(time.Duration(i) * time.Minute),
+		})
+		if err != nil {
+			t.Fatalf("UpsertPost %s: %v", rid, err)
+		}
+		if err := st.LinkSourcePost(ctx, following.ID, p.ID, t0); err != nil {
+			t.Fatalf("LinkSourcePost following: %v", err)
+		}
+		if i == 0 {
+			if err := st.LinkSourcePost(ctx, mentions.ID, p.ID, t0); err != nil {
+				t.Fatalf("LinkSourcePost mentions: %v", err)
+			}
+		}
+	}
+	// Last poll saw only 1 item, while DB holds 3 stored posts for following!
+	if err := st.RecordSourcePoll(ctx, following.ID, t0, t0.Add(10*time.Minute), "", 1); err != nil {
+		t.Fatalf("RecordSourcePoll: %v", err)
+	}
+
+	assertStoredCount := func(label string, src model.Source, want int) {
+		t.Helper()
+		raw, err := json.Marshal(src)
+		if err != nil {
+			t.Fatalf("marshal %s: %v", label, err)
+		}
+		var m map[string]any
+		if err := json.Unmarshal(raw, &m); err != nil {
+			t.Fatalf("unmarshal %s: %v", label, err)
+		}
+		got, ok := m["stored_item_count"].(float64)
+		if !ok || int(got) != want {
+			t.Fatalf("%s stored_item_count = (%v, ok=%v), want %d (json=%s)", label, m["stored_item_count"], ok, want, string(raw))
+		}
+	}
+
+	byID, err := st.GetSource(ctx, following.ID)
+	if err != nil {
+		t.Fatalf("GetSource: %v", err)
+	}
+	assertStoredCount("GetSource", byID, 3)
+	if byID.LastItemCount != 1 || byID.StoredItemCount != 3 {
+		t.Fatalf("GetSource counts = (last=%d, stored=%d), want (1, 3)", byID.LastItemCount, byID.StoredItemCount)
+	}
+
+	bySlug, err := st.GetSourceBySlug(ctx, model.PlatformX, "following")
+	if err != nil {
+		t.Fatalf("GetSourceBySlug: %v", err)
+	}
+	assertStoredCount("GetSourceBySlug", bySlug, 3)
+
+	listed, err := st.ListSources(ctx, model.PlatformX)
+	if err != nil {
+		t.Fatalf("ListSources: %v", err)
+	}
+	for _, s := range listed {
+		switch s.Slug {
+		case "following":
+			assertStoredCount("ListSources(following)", s, 3)
+		case "mentions":
+			assertStoredCount("ListSources(mentions)", s, 1)
+		case "bookmarks":
+			assertStoredCount("ListSources(bookmarks)", s, 0)
+		}
+	}
+
+	if n, err := st.CountPosts(ctx, PostFilter{SourceID: following.ID}); err != nil || n != 3 {
+		t.Fatalf("CountPosts(source) = (%d, %v), want (3, nil)", n, err)
+	}
+	if n, err := st.CountPosts(ctx, PostFilter{Platform: model.PlatformX}); err != nil || n != 3 {
+		t.Fatalf("CountPosts(platform) = (%d, %v), want (3, nil)", n, err)
+	}
+	if n, err := st.CountPosts(ctx, PostFilter{}); err != nil || n != 3 {
+		t.Fatalf("CountPosts(all) = (%d, %v), want (3, nil)", n, err)
+	}
+	_, _ = st.RecordSystemEvent(ctx, model.SystemEvent{Level: "info", Kind: "test", Title: "T", Message: "M"})
+	if n, err := st.CountSystemEvents(ctx); err != nil || n != 1 {
+		t.Fatalf("CountSystemEvents = (%d, %v), want (1, nil)", n, err)
 	}
 }
 

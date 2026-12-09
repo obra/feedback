@@ -40,6 +40,7 @@ const (
 	loginRateMaxEntries = 2048
 	defaultFeedLimit    = 100
 	maxFeedLimit        = 500
+	maxPreviewLimit     = 250
 	defaultEventsLimit  = 50
 )
 
@@ -455,8 +456,8 @@ func (s *Server) buildPreview(r *http.Request) (any, int, error) {
 	ctx, q := r.Context(), r.URL.Query()
 	scope, limit := strings.ToLower(strings.TrimSpace(q.Get("scope"))), 25
 	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
-		if v, err := strconv.Atoi(raw); err != nil || v < 1 || v > 100 {
-			return nil, http.StatusBadRequest, errors.New("limit must be between 1 and 100")
+		if v, err := strconv.Atoi(raw); err != nil || v < 1 || v > maxPreviewLimit {
+			return nil, http.StatusBadRequest, errors.New("limit must be between 1 and 250")
 		} else {
 			limit = v
 		}
@@ -472,11 +473,15 @@ func (s *Server) buildPreview(r *http.Request) (any, int, error) {
 	var posts []model.Post
 	var events []model.SystemEvent
 	var title, subtitle, feedID, feedPrefix string
+	var storedTotal int
 	var err error
 	switch scope {
 	case "status":
 		if events, err = s.store.ListSystemEvents(ctx, limit); err != nil {
 			return nil, http.StatusInternalServerError, errors.New("failed to list system events")
+		}
+		if storedTotal, err = s.store.CountSystemEvents(ctx); err != nil {
+			return nil, http.StatusInternalServerError, errors.New("failed to count system events")
 		}
 		for i := range events {
 			events[i].ActionURL = feeds.ResolveActionURL(baseURL, events[i].ActionURL)
@@ -500,6 +505,7 @@ func (s *Server) buildPreview(r *http.Request) (any, int, error) {
 		if posts, err = s.store.ListPostsBySource(ctx, src.ID, limit); err != nil {
 			return nil, http.StatusInternalServerError, errors.New("failed to list posts")
 		}
+		storedTotal = src.StoredItemCount
 		if title = src.Title; title == "" {
 			title = platformDisplayName(src.Platform) + " / " + src.Slug
 		}
@@ -512,11 +518,17 @@ func (s *Server) buildPreview(r *http.Request) (any, int, error) {
 		if posts, err = s.store.ListPostsByPlatform(ctx, plat, limit); err != nil {
 			return nil, http.StatusInternalServerError, errors.New("failed to list posts")
 		}
+		if storedTotal, err = s.store.CountPosts(ctx, db.PostFilter{Platform: plat}); err != nil {
+			return nil, http.StatusInternalServerError, errors.New("failed to count posts")
+		}
 		label := platformDisplayName(plat)
 		title, subtitle, feedID, feedPrefix = "Feedback: "+label, "All "+label+" sources", "urn:feedback:platform:"+plat, "/"+url.PathEscape(plat)+"/all"
 	case "all":
 		if posts, err = s.store.ListAllPosts(ctx, limit); err != nil {
 			return nil, http.StatusInternalServerError, errors.New("failed to list posts")
+		}
+		if storedTotal, err = s.store.CountPosts(ctx, db.PostFilter{}); err != nil {
+			return nil, http.StatusInternalServerError, errors.New("failed to count posts")
 		}
 		title, subtitle, feedID, feedPrefix = "Feedback", "All captured social feeds", "urn:feedback:all", "/all"
 	default:
@@ -528,7 +540,15 @@ func (s *Server) buildPreview(r *http.Request) (any, int, error) {
 	aOpts := feeds.FeedOptions{BaseURL: baseURL, FeedToken: token, FeedURL: atomURL, Title: title, Subtitle: subtitle, FeedID: feedID}
 	jOpts := aOpts
 	jOpts.FeedURL = jsonURL
-	res := map[string]any{"title": title, "subtitle": subtitle, "scope": scope, "atom_url": atomURL, "json_url": jsonURL}
+	res := map[string]any{
+		"title":              title,
+		"subtitle":           subtitle,
+		"scope":              scope,
+		"atom_url":           atomURL,
+		"json_url":           jsonURL,
+		"stored_total":       storedTotal,
+		"feed_default_limit": defaultFeedLimit,
+	}
 	var atomRaw, jsonRaw []byte
 	var err1, err2 error
 	if scope == "status" {
@@ -1402,7 +1422,7 @@ func defaultIntervalFor(platform, kind string) (int, int) {
 		}
 	case model.PlatformThreads:
 		switch kind {
-		case model.KindFollowing, model.KindMentions:
+		case model.KindFollowing, model.KindMentions, model.KindReplies:
 			return 600, 1200
 		default:
 			return 1200, 2400

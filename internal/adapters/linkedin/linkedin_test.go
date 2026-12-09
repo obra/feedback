@@ -168,6 +168,8 @@ func TestLinkedInMatchResponse(t *testing.T) {
 		{"https://www.linkedin.com/voyager/api/feed/updates?q=chronFeed", "application/vnd.linkedin.normalized+json+2.1", 200, true},
 		{"https://www.linkedin.com/voyager/api/voyagerFeedDashMainFeed", "application/json; charset=utf-8", 200, true},
 		{"https://www.linkedin.com/voyager/api/identity/dash/profiles", "application/json", 200, true},
+		{"https://www.linkedin.com/voyager/api/voyagerIdentityDashNotificationCards?decorationId=test", "application/vnd.linkedin.normalized+json+2.1", 200, true},
+		{"https://www.linkedin.com/voyager/api/voyagerNotificationsDashCards", "application/json", 200, true},
 		{"https://www.linkedin.com/voyager/api/graphql", "text/html", 200, false},
 		{"https://www.linkedin.com/voyager/api/graphql", "application/json", 403, false},
 		{"https://www.linkedin.com/voyager/api/messaging/conversations", "application/json", 200, false},
@@ -374,8 +376,11 @@ func TestLinkedInDetectChallengeAndDOMFallback(t *testing.T) {
 		})
 	}
 
-	if js := a.DOMFallbackJS(model.Source{Kind: model.KindFollowing}); !strings.Contains(js, `[data-urn^="urn:li:activity:"]`) {
-		t.Fatalf("DOMFallbackJS missing activity data-urn selector: %s", js)
+	js := a.DOMFallbackJS(model.Source{Kind: model.KindFollowing})
+	for _, want := range []string{`[data-urn^="urn:li:activity:"]`, `[role="listitem"][componentkey^="update-card-"]`, `[data-testid="expandable-text-box"]`, `/safety/go/`, `naturalWidth`} {
+		if !strings.Contains(js, want) {
+			t.Fatalf("DOMFallbackJS missing %q: %s", want, js)
+		}
 	}
 
 	rawDOM := readFixture(t, "dom_fallback.json")
@@ -388,5 +393,176 @@ func TestLinkedInDetectChallengeAndDOMFallback(t *testing.T) {
 	}
 	if posts[0].PublishedAt.IsZero() {
 		t.Errorf("ParseDOMFallback relative time was not parsed")
+	}
+
+	sduiDOM := []byte(`[
+		{
+			"remote_id": "urn:li:activity:7534500001",
+			"author_name": "Brian Elliott",
+			"author_url": "https://www.linkedin.com/in/brianelliott/",
+			"body_text": "Full unclipped SDUI post text",
+			"permalink": "https://www.linkedin.com/feed/update/urn:li:activity:7534500001/",
+			"published_at": "• 2h •",
+			"outbound_urls": [
+				{
+					"raw_url": "https://www.linkedin.com/safety/go/?url=https%3A%2F%2Fexample.com%2Fdeep-post&trk=feed",
+					"resolved_url": "https://www.linkedin.com/safety/go/?url=https%3A%2F%2Fexample.com%2Fdeep-post&trk=feed"
+				}
+			]
+		},
+		{
+			"remote_id": "",
+			"author_handle": "bob-sutton",
+			"author_name": "Bob Sutton",
+			"author_url": "https://www.linkedin.com/in/bob-sutton/",
+			"body_text": "SDUI post without activity URN",
+			"permalink": "https://www.linkedin.com/feed/",
+			"published_at": "1d",
+			"media": [
+				{"kind": "video_poster", "source_url": "https://media.licdn.com/dms/videocover/123.jpg"}
+			]
+		}
+	]`)
+	sduiPosts, err := a.ParseDOMFallback(model.Source{Kind: model.KindFollowing}, sduiDOM)
+	if err != nil {
+		t.Fatalf("ParseDOMFallback(sdui) error: %v", err)
+	}
+	if len(sduiPosts) != 2 {
+		t.Fatalf("len(sduiPosts) = %d, want 2: %+v", len(sduiPosts), sduiPosts)
+	}
+	if sduiPosts[0].AuthorHandle != "brianelliott" || sduiPosts[0].PublishedAt.IsZero() {
+		t.Errorf("sduiPosts[0] = %+v", sduiPosts[0])
+	}
+	if len(sduiPosts[0].OutboundURLs) != 1 || sduiPosts[0].OutboundURLs[0].ResolvedURL != "https://example.com/deep-post" {
+		t.Errorf("sduiPosts[0] OutboundURLs = %+v, want unwrapped safety/go url", sduiPosts[0].OutboundURLs)
+	}
+	if sduiPosts[1].RemoteID == "" || sduiPosts[1].Permalink != "https://www.linkedin.com/feed/" || sduiPosts[1].PublishedAt.IsZero() {
+		t.Errorf("sduiPosts[1] = %+v", sduiPosts[1])
+	}
+}
+
+func TestLinkedInParseNotificationCards(t *testing.T) {
+	a := linkedin.New()
+	src := model.Source{Platform: model.PlatformLinkedIn, Kind: model.KindMentions}
+
+	payload := []byte(`{
+		"data": {
+			"*elements": [
+				"urn:li:fsd_notificationCard:101",
+				"urn:li:fsd_notificationCard:102"
+			]
+		},
+		"included": [
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:101",
+				"objectUrn": "urn:li:comment:(urn:li:activity:7534406945986969600,7534407000000000000)",
+				"publishedAt": 1765240000000,
+				"headline": {"text": "Alice Engineer commented on your post"},
+				"contentPrimaryText": [
+					{"text": "Great point about SQLite WAL checkpoints."},
+					"Keep shipping!"
+				],
+				"contentSecondaryText": {"text": "3 replies"},
+				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3Aactivity%3A7534406945986969600"},
+				"headerImage": {
+					"accessibilityText": "Alice Engineer",
+					"actionTarget": "/in/alice-eng/",
+					"attributes": [{
+						"detailData": {
+							"nonEntityProfilePicture": {
+								"vectorImage": {
+									"rootUrl": "https://media.licdn.com/avatars/",
+									"artifacts": [{"fileIdentifyingUrlPathSegment": "alice_200.jpg", "width": 200, "height": 200}]
+								}
+							}
+						}
+					}]
+				},
+				"contentImages": [{
+					"accessibilityText": "Chart preview",
+					"attributes": [{
+						"vectorImage": {
+							"rootUrl": "https://media.licdn.com/dms/",
+							"artifacts": [{"fileIdentifyingUrlPathSegment": "chart_800.jpg", "width": 800, "height": 600}]
+						}
+					}]
+				}],
+				"*socialActivityCounts": "urn:li:fsd_socialActivityCounts:urn:li:activity:7534406945986969600"
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.social.SocialActivityCounts",
+				"entityUrn": "urn:li:fsd_socialActivityCounts:urn:li:activity:7534406945986969600",
+				"numLikes": 17,
+				"numComments": 4,
+				"numShares": 2
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:102",
+				"objectUrn": "urn:li:ugcPost:7534409999999999999",
+				"publishedAt": 1765239000000,
+				"headline": {"text": "Your post reached 500 views"},
+				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3AugcPost%3A7534409999999999999/"}
+			}
+		]
+	}`)
+
+	res, err := a.ParseResponse(src, "https://www.linkedin.com/voyager/api/voyagerIdentityDashNotificationCards", payload)
+	if err != nil {
+		t.Fatalf("ParseResponse error: %v", err)
+	}
+	if len(res.Posts) != 2 {
+		t.Fatalf("len(Posts) = %d, want 2: %+v", len(res.Posts), res.Posts)
+	}
+
+	p1 := res.Posts[0]
+	if p1.RemoteID != "urn:li:activity:7534406945986969600" {
+		t.Errorf("p1 RemoteID = %q, want urn:li:activity:7534406945986969600", p1.RemoteID)
+	}
+	if !strings.Contains(p1.BodyText, "Alice Engineer commented on your post") ||
+		!strings.Contains(p1.BodyText, "Great point about SQLite WAL checkpoints.") ||
+		!strings.Contains(p1.BodyText, "Keep shipping!") {
+		t.Errorf("p1 BodyText = %q", p1.BodyText)
+	}
+	if p1.Permalink != "https://www.linkedin.com/feed/update/urn:li:activity:7534406945986969600" {
+		t.Errorf("p1 Permalink = %q", p1.Permalink)
+	}
+	if p1.AuthorName != "Alice Engineer" || p1.AuthorHandle != "alice-eng" || p1.AuthorURL != "https://www.linkedin.com/in/alice-eng/" || p1.AuthorAvatarURL != "https://media.licdn.com/avatars/alice_200.jpg" {
+		t.Errorf("p1 author = (%q, %q, %q, %q)", p1.AuthorName, p1.AuthorHandle, p1.AuthorURL, p1.AuthorAvatarURL)
+	}
+	if !p1.PublishedAt.Equal(time.UnixMilli(1765240000000).UTC()) {
+		t.Errorf("p1 PublishedAt = %v", p1.PublishedAt)
+	}
+	if p1.Metrics.Likes != 17 || p1.Metrics.Replies != 4 || p1.Metrics.Reposts != 2 {
+		t.Errorf("p1 Metrics = %+v", p1.Metrics)
+	}
+	if len(p1.Media) != 1 || p1.Media[0].SourceURL != "https://media.licdn.com/dms/chart_800.jpg" {
+		t.Errorf("p1 Media = %+v", p1.Media)
+	}
+
+	p2 := res.Posts[1]
+	if p2.RemoteID != "urn:li:ugcPost:7534409999999999999" || p2.AuthorName != "LinkedIn" || p2.Permalink != "https://www.linkedin.com/feed/update/urn:li:ugcPost:7534409999999999999/" {
+		t.Errorf("p2 mismatch: %+v", p2)
+	}
+
+	// Fallback to included[] when data does not list *elements.
+	incOnly := []byte(`{
+		"data": {"paging": {"count": 10}},
+		"included": [
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:201",
+				"objectUrn": "urn:li:activity:7534411111111111111",
+				"publishedAt": 1765241000000,
+				"headline": {"text": "Bob mentioned you"},
+				"headerImage": {"accessibilityText": "Bob Curator", "actionTarget": "/in/bob-curator/"},
+				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3Aactivity%3A7534411111111111111"}
+			}
+		]
+	}`)
+	incRes, err := a.ParseResponse(src, "https://www.linkedin.com/voyager/api/voyagerNotificationsDash", incOnly)
+	if err != nil || len(incRes.Posts) != 1 || incRes.Posts[0].RemoteID != "urn:li:activity:7534411111111111111" || incRes.Posts[0].AuthorHandle != "bob-curator" {
+		t.Fatalf("included-only card parse = (%+v, %v)", incRes, err)
 	}
 }

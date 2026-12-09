@@ -1416,7 +1416,7 @@ func TestPreviewsPageAuthLinksAndZeroEmdashes(t *testing.T) {
 		t.Errorf("GET /previews Cache-Control = %q, want no-store", got)
 	}
 	prevBody := recPrev.Body.String()
-	for _, want := range []string{`href="/previews"`, `id="preview-feed-list"`, `Rendered`, `Atom XML`, `JSON Feed`} {
+	for _, want := range []string{`href="/previews"`, `id="preview-feed-list"`, `id="preview-limit"`, `value="25"`, `value="100"`, `value="250"`, `Rendered`, `Atom XML`, `JSON Feed`} {
 		if !strings.Contains(prevBody, want) {
 			t.Errorf("GET /previews missing %q", want)
 		}
@@ -1443,7 +1443,7 @@ func TestPreviewsPageAuthLinksAndZeroEmdashes(t *testing.T) {
 		t.Fatalf("GET /static/app.js = %d", recJS.Code)
 	}
 	jsBody := recJS.Body.String()
-	for _, want := range []string{`/previews?scope=platform&platform=`, `/previews?scope=source&source_id=`} {
+	for _, want := range []string{`/previews?scope=platform&platform=`, `/previews?scope=source&source_id=`, `"replies"`, `stored_item_count`, `stored_total`, `feed_default_limit`, `preview-limit`, ` stored`, `last: `, `Feeds serve latest `} {
 		if !strings.Contains(jsBody, want) {
 			t.Errorf("app.js missing %q", want)
 		}
@@ -1486,7 +1486,7 @@ func TestPreviewAPIAuthValidationAndScopes(t *testing.T) {
 		{"?scope=source&source_id=0", http.StatusBadRequest},
 		{"?scope=source&source_id=999999", http.StatusNotFound},
 		{"?scope=all&limit=0", http.StatusBadRequest},
-		{"?scope=all&limit=101", http.StatusBadRequest},
+		{"?scope=all&limit=251", http.StatusBadRequest},
 		{"?scope=all&limit=abc", http.StatusBadRequest},
 	}
 	for _, tc := range badCases {
@@ -1688,15 +1688,17 @@ func TestPreviewAPIAuthValidationAndScopes(t *testing.T) {
 	}
 
 	type previewPayload struct {
-		Title      string `json:"title"`
-		Subtitle   string `json:"subtitle"`
-		Scope      string `json:"scope"`
-		AtomURL    string `json:"atom_url"`
-		JSONURL    string `json:"json_url"`
-		TotalItems int    `json:"total_items"`
-		AtomXML    string `json:"atom_xml"`
-		JSONFeed   string `json:"json_feed"`
-		Entries    []struct {
+		Title            string `json:"title"`
+		Subtitle         string `json:"subtitle"`
+		Scope            string `json:"scope"`
+		AtomURL          string `json:"atom_url"`
+		JSONURL          string `json:"json_url"`
+		TotalItems       int    `json:"total_items"`
+		StoredTotal      int    `json:"stored_total"`
+		FeedDefaultLimit int    `json:"feed_default_limit"`
+		AtomXML          string `json:"atom_xml"`
+		JSONFeed         string `json:"json_feed"`
+		Entries          []struct {
 			ID            string              `json:"id"`
 			Title         string              `json:"title"`
 			AuthorName    string              `json:"author_name"`
@@ -1778,8 +1780,17 @@ func TestPreviewAPIAuthValidationAndScopes(t *testing.T) {
 
 	// 1. scope=all
 	allPrev, allRaw := fetchPreview("?scope=all")
-	if allPrev.Scope != "all" || allPrev.Title != "Feedback" || allPrev.TotalItems != 3 || len(allPrev.Entries) != 3 {
-		t.Fatalf("scope=all summary mismatch: scope=%q title=%q total=%d len=%d", allPrev.Scope, allPrev.Title, allPrev.TotalItems, len(allPrev.Entries))
+	if allPrev.Scope != "all" || allPrev.Title != "Feedback" || allPrev.TotalItems != 3 || allPrev.StoredTotal != 4 || allPrev.FeedDefaultLimit != 100 || len(allPrev.Entries) != 3 {
+		t.Fatalf("scope=all summary mismatch: scope=%q title=%q total=%d stored=%d def=%d len=%d", allPrev.Scope, allPrev.Title, allPrev.TotalItems, allPrev.StoredTotal, allPrev.FeedDefaultLimit, len(allPrev.Entries))
+	}
+	allLim1, _ := fetchPreview("?scope=all&limit=1")
+	if allLim1.TotalItems != 1 || allLim1.StoredTotal != 4 || allLim1.FeedDefaultLimit != 100 {
+		t.Fatalf("scope=all&limit=1 mismatch: total=%d stored=%d def=%d", allLim1.TotalItems, allLim1.StoredTotal, allLim1.FeedDefaultLimit)
+	}
+	// Max preview limit=250 is accepted cleanly.
+	allLim250, _ := fetchPreview("?scope=all&limit=250")
+	if allLim250.StoredTotal != 4 {
+		t.Fatalf("scope=all&limit=250 StoredTotal = %d, want 4", allLim250.StoredTotal)
 	}
 	if allPrev.AtomURL != "https://magic-kingdom.trout-rigel.ts.net:8444/feeds/"+tok+"/all.atom" ||
 		allPrev.JSONURL != "https://magic-kingdom.trout-rigel.ts.net:8444/feeds/"+tok+"/all.json" {
@@ -1826,7 +1837,7 @@ func TestPreviewAPIAuthValidationAndScopes(t *testing.T) {
 
 	// 2. scope=platform
 	xPrev, xRaw := fetchPreview("?scope=platform&platform=x")
-	if xPrev.Scope != "platform" || xPrev.TotalItems != 2 || strings.Contains(xRaw, "Threads hello") || strings.Contains(xRaw, "HIDDEN_DISABLED_SOURCE_POST") {
+	if xPrev.Scope != "platform" || xPrev.TotalItems != 2 || xPrev.StoredTotal != 3 || xPrev.FeedDefaultLimit != 100 || strings.Contains(xRaw, "Threads hello") || strings.Contains(xRaw, "HIDDEN_DISABLED_SOURCE_POST") {
 		t.Fatalf("scope=platform&platform=x mismatch: total=%d raw=%s", xPrev.TotalItems, xRaw)
 	}
 	if !strings.HasSuffix(xPrev.AtomURL, "/feeds/"+tok+"/x/all.atom") || !strings.HasSuffix(xPrev.JSONURL, "/feeds/"+tok+"/x/all.json") {
@@ -1834,14 +1845,14 @@ func TestPreviewAPIAuthValidationAndScopes(t *testing.T) {
 	}
 
 	liPrev, liRaw := fetchPreview("?scope=platform&platform=linkedin")
-	if liPrev.TotalItems != 0 || len(liPrev.Entries) != 0 || strings.Contains(liRaw, "HIDDEN_DISABLED_PLATFORM_POST") {
+	if liPrev.TotalItems != 0 || liPrev.StoredTotal != 0 || len(liPrev.Entries) != 0 || strings.Contains(liRaw, "HIDDEN_DISABLED_PLATFORM_POST") {
 		t.Fatalf("disabled platform linkedin leaked posts: %s", liRaw)
 	}
 
 	// 3. scope=source (including limit=1 and direct preview of disabled source)
 	srcPrev, _ := fetchPreview("?scope=source&source_id=" + itoa64(srcX.ID) + "&limit=1")
-	if srcPrev.Scope != "source" || srcPrev.TotalItems != 1 || len(srcPrev.Entries) != 1 {
-		t.Fatalf("scope=source limit=1 mismatch: total=%d len=%d", srcPrev.TotalItems, len(srcPrev.Entries))
+	if srcPrev.Scope != "source" || srcPrev.TotalItems != 1 || srcPrev.StoredTotal != 3 || srcPrev.FeedDefaultLimit != 100 || len(srcPrev.Entries) != 1 {
+		t.Fatalf("scope=source limit=1 mismatch: total=%d stored=%d len=%d", srcPrev.TotalItems, srcPrev.StoredTotal, len(srcPrev.Entries))
 	}
 	if !strings.HasSuffix(srcPrev.AtomURL, "/feeds/"+tok+"/x/following.atom") || !strings.HasSuffix(srcPrev.JSONURL, "/feeds/"+tok+"/x/following.json") {
 		t.Errorf("source feed URLs = (%q, %q)", srcPrev.AtomURL, srcPrev.JSONURL)
@@ -1854,13 +1865,24 @@ func TestPreviewAPIAuthValidationAndScopes(t *testing.T) {
 
 	// 4. scope=status
 	stPrev, _ := fetchPreview("?scope=status")
-	if stPrev.Scope != "status" || stPrev.Title != "Feedback Status" || len(stPrev.Events) != 2 {
-		t.Fatalf("scope=status mismatch: scope=%q title=%q len=%d", stPrev.Scope, stPrev.Title, len(stPrev.Events))
+	if stPrev.Scope != "status" || stPrev.Title != "Feedback Status" || stPrev.StoredTotal != 2 || stPrev.FeedDefaultLimit != 100 || len(stPrev.Events) != 2 {
+		t.Fatalf("scope=status mismatch: scope=%q title=%q stored=%d len=%d", stPrev.Scope, stPrev.Title, stPrev.StoredTotal, len(stPrev.Events))
 	}
 	if !strings.HasSuffix(stPrev.AtomURL, "/feeds/"+tok+"/status.atom") || !strings.HasSuffix(stPrev.JSONURL, "/feeds/"+tok+"/status.json") {
 		t.Errorf("status feed URLs = (%q, %q)", stPrev.AtomURL, stPrev.JSONURL)
 	}
 	if stPrev.Events[0].ActionURL != "" || stPrev.Events[1].ActionURL != "https://magic-kingdom.trout-rigel.ts.net:8444/browser" {
 		t.Errorf("unexpected status event ActionURLs: %+v", stPrev.Events)
+	}
+
+	// 5. Creating a threads replies source via API succeeds.
+	recReplies := doJSONReq(t, env.handler, http.MethodPost, "http://localhost:8090/api/sources", map[string]any{
+		"platform": "threads",
+		"kind":     "replies",
+		"title":    "Threads Replies Extra",
+		"slug":     "replies-extra",
+	}, cookie)
+	if recReplies.Code != http.StatusCreated {
+		t.Fatalf("POST threads replies source = %d, want 201 (body=%s)", recReplies.Code, recReplies.Body.String())
 	}
 }

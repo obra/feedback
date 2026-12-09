@@ -12,6 +12,7 @@
   const KIND_LABELS = {
     following: "Following",
     mentions: "Mentions",
+    replies: "Replies",
     bookmarks: "Bookmarks",
     list: "List",
     profile: "Profile",
@@ -20,7 +21,7 @@
 
   const PLATFORM_KINDS = {
     x: ["following", "mentions", "bookmarks", "list", "profile", "search"],
-    threads: ["following", "mentions", "profile", "search"],
+    threads: ["following", "mentions", "replies", "profile", "search"],
     linkedin: ["following", "mentions", "profile", "search"],
   };
 
@@ -36,6 +37,7 @@
     threads: {
       following: [10, 20],
       mentions: [10, 20],
+      replies: [10, 20],
       profile: [20, 40],
       search: [20, 40],
     },
@@ -50,6 +52,7 @@
   const TARGET_HINTS = {
     following: { placeholder: "Not required for Following", required: false },
     mentions: { placeholder: "Not required for Mentions", required: false },
+    replies: { placeholder: "Optional", required: false },
     bookmarks: { placeholder: "Not required for Bookmarks", required: false },
     list: { placeholder: "Numeric list ID or https://x.com/i/lists/12345", required: true },
     profile_x: { placeholder: "@handle or https://x.com/handle", required: true },
@@ -472,8 +475,10 @@
         tdInterval.textContent = formatMinutesRange(src.interval_min_sec, src.interval_max_sec);
 
         const tdItems = document.createElement("td");
-        tdItems.className = "mono";
-        tdItems.textContent = String(src.last_item_count || 0);
+        tdItems.appendChild(el("div", "mono", String(src.stored_item_count || 0) + " stored"));
+        if (src.last_polled_at) {
+          tdItems.appendChild(el("div", "muted mono", "last: " + String(src.last_item_count || 0)));
+        }
 
         const tdLast = document.createElement("td");
         tdLast.textContent = formatRelativeTime(src.last_polled_at);
@@ -940,6 +945,9 @@
     const copyAtomBtn = $("preview-copy-atom"), copyJsonBtn = $("preview-copy-json");
     const p = new URLSearchParams(window.location.search), initScope = (p.get("scope") || "all").toLowerCase();
     const initPlat = (p.get("platform") || "").toLowerCase();
+    const limitSelect = $("preview-limit");
+    let activeLimit = ["25", "100", "250"].includes(p.get("limit")) ? p.get("limit") : "25";
+    if (limitSelect) limitSelect.value = activeLimit;
     let activeSpec = initScope === "source" && p.get("source_id") ? { scope: "source", source_id: p.get("source_id") }
       : initScope === "platform" && PLATFORM_KINDS[initPlat] ? { scope: "platform", platform: initPlat }
       : initScope === "status" ? { scope: "status" } : { scope: "all" };
@@ -1051,7 +1059,7 @@
       ((status && status.platforms) || [{ name: "x" }, { name: "threads" }, { name: "linkedin" }]).forEach(function (pl) { addBtn("All " + (PLATFORM_NAMES[pl.name] || pl.name), { scope: "platform", platform: pl.name }, pl.enabled === false ? "off" : ""); });
       frag.appendChild(el("div", "preview-group", "Sources and searches")); const srcs = (status && status.sources) || [];
       if (!srcs.length) frag.appendChild(el("div", "muted", "No sources configured."));
-      srcs.forEach(function (src) { addBtn(src.title, { scope: "source", source_id: String(src.id) }, String(src.last_item_count || 0) + (src.enabled ? "" : " off"), PLATFORM_NAMES[src.platform] || src.platform); });
+      srcs.forEach(function (src) { addBtn(src.title, { scope: "source", source_id: String(src.id) }, String(src.stored_item_count || 0) + (src.enabled ? "" : " off"), PLATFORM_NAMES[src.platform] || src.platform); });
       feedList.replaceChildren(frag);
     }
     async function loadPreview(spec, updateURL, preserveNotice) {
@@ -1061,13 +1069,21 @@
       previewAbort = controller;
       if (!preserveNotice) clearNotice(noticeEl);
       const qs = specQuery(spec);
-      if (updateURL) window.history.replaceState(null, "", "/previews" + qs);
+      const urlQS = activeLimit !== "25" ? qs + "&limit=" + encodeURIComponent(activeLimit) : qs;
+      if (updateURL) window.history.replaceState(null, "", "/previews" + urlQS);
       try {
-        const data = await api("/api/preview" + qs + "&limit=25", controller ? { signal: controller.signal } : undefined);
+        const data = await api("/api/preview" + qs + "&limit=" + encodeURIComponent(activeLimit), controller ? { signal: controller.signal } : undefined);
         if (seq !== previewSeq) return;
         currentPreview = data;
         $("preview-title").textContent = data.title || "Feed Preview";
-        $("preview-meta").textContent = (data.total_items || 0) + (data.scope === "status" ? " events" : " items") + (data.subtitle ? " \u00b7 " + data.subtitle : "");
+        const shown = data.total_items || 0;
+        const stored = data.stored_total !== undefined && data.stored_total !== null ? data.stored_total : shown;
+        const defLimit = data.feed_default_limit || 100;
+        if (data.scope === "status") {
+          $("preview-meta").textContent = (stored === 0 ? "0 events" : "Showing " + shown + " of " + stored + " events") + (data.subtitle ? " \u00b7 " + data.subtitle : "");
+        } else {
+          $("preview-meta").textContent = (stored === 0 ? "0 stored posts" : "Showing " + shown + " of " + stored + " stored posts") + " \u00b7 Feeds serve latest " + defLimit + " (?limit=1..500)";
+        }
         $("preview-atom").textContent = data.atom_xml || ""; $("preview-json").textContent = data.json_feed || ""; copyAtomBtn.disabled = !data.atom_url; copyJsonBtn.disabled = !data.json_url; renderCards(data);
       } catch (err) {
         if (seq !== previewSeq || (err && err.name === "AbortError")) return;
@@ -1083,6 +1099,7 @@
     }
     document.querySelectorAll("[data-preview-tab]").forEach(function (btn) { btn.addEventListener("click", function () { setTab(btn.dataset.previewTab); }); });
     $("preview-refresh-btn").addEventListener("click", refreshAll);
+    if (limitSelect) limitSelect.addEventListener("change", function () { activeLimit = limitSelect.value || "25"; loadPreview(activeSpec, true); });
     copyAtomBtn.addEventListener("click", function () { if (currentPreview && currentPreview.atom_url) copyText(currentPreview.atom_url, copyAtomBtn); });
     copyJsonBtn.addEventListener("click", function () { if (currentPreview && currentPreview.json_url) copyText(currentPreview.json_url, copyJsonBtn); });
     setupTopbarHandlers(refreshAll); setTab("rendered"); refreshAll();

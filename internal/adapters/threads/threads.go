@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"regexp"
 	"sort"
@@ -20,6 +21,7 @@ const loginURL = "https://www.threads.com/login"
 var (
 	validHandleRe = regexp.MustCompile(`^[A-Za-z0-9_.]{1,50}$`)
 	postURLRe     = regexp.MustCompile(`(?i)^https?://(?:www\.)?threads\.(?:com|net)/@[^/]+/post/([^/?#]+)`)
+	destPostRe    = regexp.MustCompile(`(?i)(?:^|/)@([^/?#]+)/post/([^/?#]+)`)
 )
 
 // Adapter implements adapters.Adapter for Threads.
@@ -38,6 +40,7 @@ func (a *Adapter) SourceKinds() []string {
 	return []string{
 		model.KindFollowing,
 		model.KindMentions,
+		model.KindReplies,
 		model.KindProfile,
 		model.KindSearch,
 	}
@@ -53,6 +56,8 @@ func (a *Adapter) TargetURL(src model.Source) (string, error) {
 		return "https://www.threads.com/following", nil
 	case model.KindMentions:
 		return "https://www.threads.com/activity/mentions", nil
+	case model.KindReplies:
+		return "https://www.threads.com/activity/replies", nil
 	case model.KindProfile:
 		handle, err := parseProfileHandle(src.Target)
 		if err != nil {
@@ -87,7 +92,8 @@ func (a *Adapter) MatchResponse(reqURL, mimeType string, status int) bool {
 	if status < 200 || status >= 300 {
 		return false
 	}
-	if !strings.Contains(strings.ToLower(mimeType), "json") {
+	mimeLow := strings.ToLower(strings.TrimSpace(mimeType))
+	if mimeLow != "" && !strings.Contains(mimeLow, "json") && !strings.Contains(mimeLow, "javascript") {
 		return false
 	}
 	u, err := url.Parse(reqURL)
@@ -297,14 +303,14 @@ func (a *Adapter) ParseDOMFallback(src model.Source, rawJSON []byte) ([]model.Ca
 }
 
 func parseJSONPayload(raw []byte) (adapters.ParseResult, error) {
-	trimmed := strings.TrimSpace(string(raw))
+	trimmed := stripXSSIPrefix(string(raw))
 	if trimmed == "" {
 		return adapters.ParseResult{}, nil
 	}
 
-	var root any
-	if err := json.Unmarshal(raw, &root); err != nil {
-		return adapters.ParseResult{}, fmt.Errorf("decode threads json: %w", err)
+	roots, err := decodeThreadsDocuments(trimmed)
+	if err != nil {
+		return adapters.ParseResult{}, err
 	}
 
 	var posts []model.CapturedPost
@@ -320,15 +326,19 @@ func parseJSONPayload(raw []byte) (adapters.ParseResult, error) {
 		posts = append(posts, p)
 	}
 
-	walkThreads(root, addPost)
+	for _, root := range roots {
+		walkThreads(root, addPost)
+	}
 
 	if len(posts) == 0 {
-		if rootMap, ok := root.(map[string]any); ok {
-			if kind, reason := detectJSONChallenge(rootMap); kind != adapters.ChallengeNone {
-				return adapters.ParseResult{
-					Challenge: kind,
-					Reason:    reason,
-				}, nil
+		for _, root := range roots {
+			if rootMap, ok := root.(map[string]any); ok {
+				if kind, reason := detectJSONChallenge(rootMap); kind != adapters.ChallengeNone {
+					return adapters.ParseResult{
+						Challenge: kind,
+						Reason:    reason,
+					}, nil
+				}
 			}
 		}
 	}
@@ -336,11 +346,69 @@ func parseJSONPayload(raw []byte) (adapters.ParseResult, error) {
 	return adapters.ParseResult{Posts: posts}, nil
 }
 
+func stripXSSIPrefix(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	for _, prefix := range []string{"for (;;);", "for(;;);"} {
+		if strings.HasPrefix(trimmed, prefix) {
+			trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, prefix))
+			break
+		}
+	}
+	return trimmed
+}
+
+func decodeThreadsDocuments(trimmed string) ([]any, error) {
+	var single any
+	if err := json.Unmarshal([]byte(trimmed), &single); err == nil {
+		return []any{single}, nil
+	}
+
+	var roots []any
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	for {
+		var doc any
+		if err := dec.Decode(&doc); err != nil {
+			if errors.Is(err, io.EOF) {
+				return roots, nil
+			}
+			break
+		}
+		if doc != nil {
+			roots = append(roots, doc)
+		}
+	}
+
+	lines := strings.Split(trimmed, "\n")
+	roots = nil
+	for _, line := range lines {
+		cleanLine := stripXSSIPrefix(line)
+		if cleanLine == "" {
+			continue
+		}
+		var doc any
+		if err := json.Unmarshal([]byte(cleanLine), &doc); err != nil {
+			return nil, fmt.Errorf("decode threads json: %w", err)
+		}
+		if doc != nil {
+			roots = append(roots, doc)
+		}
+	}
+	return roots, nil
+}
+
 func walkThreads(v any, addPost func(model.CapturedPost, bool)) {
 	switch node := v.(type) {
 	case map[string]any:
 		if items := asSlice(node["thread_items"]); len(items) > 0 {
 			parseThreadItems(items, addPost)
+			return
+		}
+		if looksLikeNotification(node) {
+			p, ok := parseNotification(node)
+			if ok && p.ConversationID == "" {
+				p.ConversationID = p.RemoteID
+			}
+			addPost(p, ok)
 			return
 		}
 		if looksLikePost(node) {
@@ -364,6 +432,184 @@ func walkThreads(v any, addPost func(model.CapturedPost, bool)) {
 			walkThreads(item, addPost)
 		}
 	}
+}
+
+func looksLikeNotification(m map[string]any) bool {
+	if asMap(m["ufi_media"]) != nil {
+		return true
+	}
+	if strings.TrimSpace(asString(m["notif_name"])) != "" && strings.Contains(asString(m["destination"]), "/post/") {
+		return extractNotifText(m["body"]) != "" ||
+			extractNotifText(m["subtitle"]) != "" ||
+			extractNotifText(m["title"]) != ""
+	}
+	return false
+}
+
+func parseNotification(node map[string]any) (model.CapturedPost, bool) {
+	ufiMedia := asMap(node["ufi_media"])
+	dest := strings.TrimSpace(asString(node["destination"]))
+	var destHandle, destCode string
+	if m := destPostRe.FindStringSubmatch(dest); len(m) == 3 {
+		destHandle = strings.TrimPrefix(strings.TrimSpace(m[1]), "@")
+		destCode = strings.TrimSpace(m[2])
+	}
+
+	senderNode := extractFirstSenderNode(node["sender_users"])
+	ufiUser := asMap(ufiMedia["user"])
+
+	remoteID := firstNonEmpty(
+		asString(ufiMedia["pk"]),
+		asString(ufiMedia["code"]),
+		asString(node["pk"]),
+		asString(node["edge_id"]),
+		destCode,
+	)
+	handle := strings.TrimPrefix(strings.TrimSpace(firstNonEmpty(
+		asString(ufiUser["username"]),
+		asString(senderNode["username"]),
+		destHandle,
+	)), "@")
+	if remoteID == "" || handle == "" {
+		return model.CapturedPost{}, false
+	}
+
+	var senderName, senderAvatar string
+	senderHandle := strings.TrimPrefix(strings.TrimSpace(asString(senderNode["username"])), "@")
+	if senderHandle == "" || strings.EqualFold(senderHandle, handle) {
+		senderName = asString(senderNode["full_name"])
+		senderAvatar = asString(senderNode["profile_pic_url"])
+	}
+	name := firstNonEmpty(asString(ufiUser["full_name"]), senderName, handle)
+	avatar := firstNonEmpty(asString(ufiUser["profile_pic_url"]), senderAvatar)
+	authorURL := "https://www.threads.com/@" + handle
+
+	bodyText := firstNonEmpty(
+		extractNotifText(node["body"]),
+		extractNotifText(node["subtitle"]),
+		extractNotifText(node["title"]),
+		extractCaptionText(ufiMedia),
+	)
+
+	postSlug := firstNonEmpty(asString(ufiMedia["code"]), destCode, remoteID)
+	permalink := fmt.Sprintf("https://www.threads.com/@%s/post/%s", handle, postSlug)
+	pubAt := parseUnixSec(ufiMedia["taken_at"])
+	if pubAt.IsZero() {
+		pubAt = parseUnixSec(node["timestamp"])
+	}
+
+	tpa := asMap(ufiMedia["text_post_app_info"])
+	outbound := extractOutboundURLs(tpa)
+	media := extractMedia(ufiMedia)
+	seenMedia := make(map[string]struct{}, len(media))
+	for _, m := range media {
+		if m.SourceURL != "" {
+			seenMedia[m.SourceURL] = struct{}{}
+		}
+	}
+	for _, item := range asSlice(node["image_list"]) {
+		im := asMap(item)
+		if im == nil {
+			continue
+		}
+		srcURL := strings.TrimSpace(asString(im["url"]))
+		if srcURL == "" {
+			continue
+		}
+		if _, dup := seenMedia[srcURL]; dup {
+			continue
+		}
+		seenMedia[srcURL] = struct{}{}
+		media = append(media, model.MediaRef{
+			Kind:      "image",
+			SourceURL: srcURL,
+			AltText:   asString(im["alt_text"]),
+			Width:     asInt(im["width"]),
+			Height:    asInt(im["height"]),
+		})
+	}
+
+	var quoted *model.QuotedPost
+	if tpa != nil {
+		if share := asMap(tpa["share_info"]); share != nil {
+			if qpMap := asMap(share["quoted_post"]); qpMap != nil {
+				quoted = parseQuotedPost(qpMap, 1)
+			}
+		}
+	}
+
+	var metrics model.PostMetrics
+	if ufiMedia != nil {
+		metrics.Likes = asInt(ufiMedia["like_count"])
+	}
+	if tpa != nil {
+		metrics.Replies = asInt(tpa["direct_reply_count"])
+		metrics.Reposts = asInt(tpa["repost_count"])
+		metrics.Quotes = asInt(tpa["quote_count"])
+	}
+
+	var convID, inReplyToID, inReplyToAuthor string
+	var isReply bool
+	if tpa != nil {
+		if rootPost := asMap(tpa["root_post"]); rootPost != nil {
+			convID = firstNonEmpty(asString(rootPost["pk"]), asString(rootPost["code"]))
+		}
+		if rta := asMap(tpa["reply_to_author"]); rta != nil {
+			inReplyToAuthor = strings.TrimPrefix(asString(rta["username"]), "@")
+		}
+		inReplyToID = firstNonEmpty(asString(tpa["direct_reply_to_post_id"]), asString(tpa["reply_to_post_id"]))
+		if b, ok := tpa["is_reply"].(bool); ok && b {
+			isReply = true
+		}
+	}
+	if inReplyToID != "" || strings.Contains(strings.ToLower(asString(node["notif_name"])), "reply") {
+		isReply = true
+	}
+
+	rawBytes, _ := json.Marshal(node)
+	return model.CapturedPost{
+		Platform:        model.PlatformThreads,
+		RemoteID:        remoteID,
+		ConversationID:  convID,
+		InReplyToID:     inReplyToID,
+		InReplyToAuthor: inReplyToAuthor,
+		AuthorHandle:    handle,
+		AuthorName:      name,
+		AuthorURL:       authorURL,
+		AuthorAvatarURL: avatar,
+		BodyText:        bodyText,
+		Permalink:       permalink,
+		PublishedAt:     pubAt,
+		OutboundURLs:    outbound,
+		Media:           media,
+		QuotedPost:      quoted,
+		Metrics:         metrics,
+		IsReply:         isReply,
+		RawJSON:         string(rawBytes),
+	}, true
+}
+
+func extractFirstSenderNode(v any) map[string]any {
+	su := asMap(v)
+	if su == nil {
+		return nil
+	}
+	edges := asSlice(su["edges"])
+	if len(edges) == 0 {
+		return nil
+	}
+	firstEdge := asMap(edges[0])
+	if firstEdge == nil {
+		return nil
+	}
+	return asMap(firstEdge["node"])
+}
+
+func extractNotifText(v any) string {
+	if m := asMap(v); m != nil {
+		return asString(m["text"])
+	}
+	return asString(v)
 }
 
 func parseThreadItems(items []any, addPost func(model.CapturedPost, bool)) {
@@ -507,8 +753,10 @@ func parseSinglePost(postMap map[string]any, depth int) (model.CapturedPost, boo
 		if rta := asMap(tpa["reply_to_author"]); rta != nil {
 			inReplyToAuthor = strings.TrimPrefix(asString(rta["username"]), "@")
 		}
-		if directID := asString(tpa["direct_reply_to_post_id"]); directID != "" {
+		if directID := firstNonEmpty(asString(tpa["direct_reply_to_post_id"]), asString(tpa["reply_to_post_id"])); directID != "" {
 			inReplyToID = directID
+			isReply = true
+		} else if b, ok := tpa["is_reply"].(bool); ok && b {
 			isReply = true
 		}
 	}
@@ -571,6 +819,9 @@ func parseQuotedPost(qpMap map[string]any, depth int) *model.QuotedPost {
 }
 
 func extractCaptionText(postMap map[string]any) string {
+	if postMap == nil {
+		return ""
+	}
 	if capMap := asMap(postMap["caption"]); capMap != nil {
 		if txt := asString(capMap["text"]); txt != "" {
 			return txt
