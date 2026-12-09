@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  {{template "head" .}}
+</head>
+<body data-page="browser" data-open-target="{{.OpenTarget}}">
+  <div class="browser-shell">
+    <header class="browser-bar">
+      <div class="brand-group">
+        <a class="brand" href="/">
+          <span class="brand-mark">F</span>
+          <span>Feedback</span>
+        </a>
+        <span id="vnc-pause-pill" class="pill warn">Capture paused while browser view is open</span>
+      </div>
+      <div class="btn-row">
+        <button type="button" class="btn btn-sm" data-open-platform="x">Open X</button>
+        <button type="button" class="btn btn-sm" data-open-platform="threads">Open Threads</button>
+        <button type="button" class="btn btn-sm" data-open-platform="linkedin">Open LinkedIn</button>
+        <button id="resume-capture-btn" type="button" class="btn btn-sm btn-primary">Done: Resume capture</button>
+      </div>
+    </header>
+    <div id="browser-notice" class="banner hidden" style="margin:8px 20px 0;" role="status"></div>
+    <iframe
+      id="vnc-frame"
+      class="vnc-frame"
+      title="Live Chrome Desktop"
+      src="/vnc/vnc.html?autoconnect=1&amp;resize=scale&amp;path=vnc/websockify"
+      allow="clipboard-read; clipboard-write"
+    ></iframe>
+  </div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

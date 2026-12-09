@@ -1,0 +1,32 @@
+{{define "head"}}
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Title}}</title>
+<link rel="stylesheet" href="/static/app.css">
+{{end}}
+
+{{define "topbar"}}
+<header class="topbar">
+  <div class="topbar-inner">
+    <div class="brand-group">
+      <a class="brand" href="/">
+        <span class="brand-mark">F</span>
+        <span>Feedback</span>
+      </a>
+      <nav class="nav-links" aria-label="Main navigation">
+        <a class="nav-link {{if eq .Page "dashboard"}}active{{end}}" href="/">Dashboard</a>
+        <a class="nav-link {{if eq .Page "browser"}}active{{end}}" href="/browser">Browser</a>
+        <a class="nav-link {{if eq .Page "debug"}}active{{end}}" href="/debug">Diagnostics</a>
+      </nav>
+    </div>
+    <div class="topbar-controls">
+      <span class="health-chip">
+        <span id="chrome-dot" class="dot"></span>
+        <span id="chrome-label">Checking Chrome</span>
+      </span>
+      <button id="global-pause-btn" type="button" class="btn btn-sm">Pause capture</button>
+      <button id="logout-btn" type="button" class="btn btn-sm">Sign out</button>
+    </div>
+  </div>
+</header>
+{{end}}

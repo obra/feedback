@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  {{template "head" .}}
+</head>
+<body data-page="dashboard">
+  {{template "topbar" .}}
+  <main class="container">
+    <div id="dash-notice" class="banner hidden" role="status"></div>
+
+    <section class="section panel subscribe-bar">
+      <div class="subscribe-copy">
+        <h1>Subscribe in your feed reader</h1>
+        <p>Import the OPML bundle for all sources and status alerts, or copy individual Atom and JSON Feed URLs below.</p>
+      </div>
+      <div class="btn-row">
+        <a id="opml-link" class="btn btn-primary" href="#" download="feedback.opml">Download OPML</a>
+        <button id="copy-all-atom" type="button" class="btn">Copy All Feeds Atom</button>
+        <button id="copy-status-atom" type="button" class="btn">Copy Status Alert Feed</button>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-header">
+        <h2 class="section-title">Platforms</h2>
+        <span class="muted">Log in via Browser when a platform needs a session or challenge check.</span>
+      </div>
+      <div id="platform-grid" class="platform-grid"></div>
+    </section>
+
+    <section class="section">
+      <div class="section-header">
+        <h2 class="section-title">Sources and searches</h2>
+      </div>
+      <div class="panel table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Platform</th>
+              <th>Kind</th>
+              <th>Source</th>
+              <th>Interval</th>
+              <th>Items</th>
+              <th>Last captured</th>
+              <th>Feeds and actions</th>
+            </tr>
+          </thead>
+          <tbody id="sources-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-header">
+        <h2 class="section-title">Add source or search</h2>
+      </div>
+      <form id="add-source-form" class="panel form-grid">
+        <div class="field">
+          <label for="add-platform">Platform</label>
+          <select id="add-platform" name="platform">
+            <option value="x">X</option>
+            <option value="threads">Threads</option>
+            <option value="linkedin">LinkedIn</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="add-kind">Kind</label>
+          <select id="add-kind" name="kind"></select>
+        </div>
+        <div class="field field-wide">
+          <label for="add-target">Target or query</label>
+          <input id="add-target" name="target" type="text" placeholder="Target">
+        </div>
+        <div id="add-sort-wrap" class="field hidden">
+          <label for="add-sort">Search sort</label>
+          <select id="add-sort" name="search_sort">
+            <option value="live">Live (recent)</option>
+            <option value="top">Top</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="add-title">Feed title</label>
+          <input id="add-title" name="title" type="text" placeholder="e.g. Go Engineering Search" required>
+        </div>
+        <div class="field">
+          <label for="add-min-min">Min minutes</label>
+          <input id="add-min-min" name="interval_min_min" type="number" min="1" max="1440" value="15" required>
+        </div>
+        <div class="field">
+          <label for="add-max-min">Max minutes</label>
+          <input id="add-max-min" name="interval_max_min" type="number" min="1" max="1440" value="30" required>
+        </div>
+        <div class="field">
+          <button type="submit" class="btn btn-primary">Add source</button>
+        </div>
+      </form>
+    </section>
+  </main>
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,59 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  {{template "head" .}}
+</head>
+<body data-page="debug">
+  {{template "topbar" .}}
+  <main class="container">
+    <div id="debug-notice" class="banner hidden" role="status"></div>
+
+    <section class="section panel subscribe-bar">
+      <div>
+        <h1 style="margin:0 0 2px;font-size:18px;font-weight:700;">Diagnostics and controls</h1>
+        <p id="debug-runtime" class="muted mono" style="margin:0;">Loading runtime status...</p>
+      </div>
+      <div class="btn-row">
+        <button id="recycle-chrome-btn" type="button" class="btn">Recycle Chrome now</button>
+        <button id="rotate-token-btn" type="button" class="btn btn-danger">Rotate feed token</button>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-header">
+        <h2 class="section-title">System events</h2>
+      </div>
+      <div class="panel table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Level</th>
+              <th>Platform</th>
+              <th>Time</th>
+              <th>Title</th>
+              <th>Message</th>
+            </tr>
+          </thead>
+          <tbody id="events-body"></tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="section">
+      <div class="section-header">
+        <h2 class="section-title">Raw capture sample inspector</h2>
+        <div class="field" style="min-width:260px;">
+          <label for="sample-source-select" class="hidden">Select source</label>
+          <select id="sample-source-select">
+            <option value="">Choose a source...</option>
+          </select>
+        </div>
+      </div>
+      <div id="samples-container" class="panel">
+        <div class="sample-card muted">Select a source to inspect captured API payloads.</div>
+      </div>
+    </section>
+  </main>
+  <script src="/static/app.js"></script>
+</body>
+</html>

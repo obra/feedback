@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  {{template "head" .}}
+</head>
+<body data-page="setup">
+  <main class="auth-shell">
+    <section class="auth-card">
+      <h1>Set up Feedback</h1>
+      <p>Create the single-user admin password for this instance.</p>
+      <div id="auth-error" class="banner hidden" role="alert"></div>
+      <form id="auth-form" class="auth-form">
+        <div class="field">
+          <label for="password">Password</label>
+          <input id="password" name="password" type="password" autocomplete="new-password" minlength="8" maxlength="72" required autofocus>
+        </div>
+        <div class="field">
+          <label for="password-confirm">Confirm password</label>
+          <input id="password-confirm" name="password_confirm" type="password" autocomplete="new-password" minlength="8" maxlength="72" required>
+        </div>
+        <button type="submit" class="btn btn-primary">Create password</button>
+      </form>
+      <p class="auth-hint">Use 8 to 72 characters. Feed links use a separate rotatable bearer token.</p>
+    </section>
+  </main>
+  <script src="/static/app.js"></script>
+</body>
+</html>

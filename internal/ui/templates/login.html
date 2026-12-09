@@ -1,0 +1,24 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  {{template "head" .}}
+</head>
+<body data-page="login">
+  <main class="auth-shell">
+    <section class="auth-card">
+      <h1>Sign in to Feedback</h1>
+      <p>Enter your admin password to manage captures and open the browser console.</p>
+      <div id="auth-error" class="banner hidden" role="alert"></div>
+      <form id="auth-form" class="auth-form">
+        <div class="field">
+          <label for="password">Password</label>
+          <input id="password" name="password" type="password" autocomplete="current-password" required autofocus>
+        </div>
+        <button type="submit" class="btn btn-primary">Sign in</button>
+      </form>
+      <p class="auth-hint">Forgot your password? Run <code class="mono">feedback reset-password</code> on the host.</p>
+    </section>
+  </main>
+  <script src="/static/app.js"></script>
+</body>
+</html>
