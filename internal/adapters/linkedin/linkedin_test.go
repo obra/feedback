@@ -2,6 +2,7 @@ package linkedin_test
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -38,7 +39,7 @@ func TestLinkedInMetadataAndTargetURLs(t *testing.T) {
 		t.Fatalf("PreScrollJS = %q, want empty", js)
 	}
 
-	wantKinds := []string{"following", "mentions", "profile", "search"}
+	wantKinds := []string{"following", "mentions", "replies", "profile", "search"}
 	gotKinds := a.SourceKinds()
 	if len(gotKinds) != len(wantKinds) {
 		t.Fatalf("SourceKinds() = %v, want %v", gotKinds, wantKinds)
@@ -63,7 +64,12 @@ func TestLinkedInMetadataAndTargetURLs(t *testing.T) {
 		{
 			name:    "mentions",
 			src:     model.Source{Kind: model.KindMentions},
-			wantURL: "https://www.linkedin.com/notifications/",
+			wantURL: "https://www.linkedin.com/notifications/?filter=mentions_all",
+		},
+		{
+			name:    "replies",
+			src:     model.Source{Kind: model.KindReplies},
+			wantURL: "https://www.linkedin.com/notifications/?filter=my_posts_comments",
 		},
 		{
 			name:    "profile in prefix",
@@ -581,8 +587,8 @@ func TestLinkedInParseNotificationCards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseResponse error: %v", err)
 	}
-	if len(res.Posts) != 4 {
-		t.Fatalf("len(Posts) = %d, want 4 (2 cards on same post + 1 ugcPost card + 1 full update): %+v", len(res.Posts), res.Posts)
+	if len(res.Posts) != 3 {
+		t.Fatalf("len(Posts) = %d, want 3 (2 content cards + 1 full update, filtering out 500 views noise): %+v", len(res.Posts), res.Posts)
 	}
 
 	p1 := res.Posts[0]
@@ -609,18 +615,19 @@ func TestLinkedInParseNotificationCards(t *testing.T) {
 	if len(p1.Media) != 1 || p1.Media[0].SourceURL != "https://media.licdn.com/dms/chart_800.jpg" {
 		t.Errorf("p1 Media = %+v", p1.Media)
 	}
-
-	p2 := res.Posts[1]
-	if p2.RemoteID != "urn:li:fsd_notificationCard:102" || p2.AuthorName != "LinkedIn" || p2.Permalink != "https://www.linkedin.com/feed/update/urn:li:ugcPost:7534409999999999999/" {
-		t.Errorf("p2 mismatch: %+v", p2)
+	if !p1.IsReply || p1.InReplyToID != "urn:li:activity:7534406945986969600" || p1.ConversationID != "urn:li:activity:7534406945986969600" {
+		t.Errorf("p1 reply linkage = (isReply=%v, inReplyTo=%q, conv=%q), want true / activity 7534406945986969600", p1.IsReply, p1.InReplyToID, p1.ConversationID)
 	}
 
-	p3 := res.Posts[2]
+	p3 := res.Posts[1]
 	if p3.RemoteID != "urn:li:fsd_notificationCard:103" || p3.AuthorName != "Bob Smith" || p3.AuthorURL != "" || p3.Permalink != "https://www.linkedin.com/feed/update/urn:li:activity:7534406945986969600" {
 		t.Errorf("p3 mismatch: %+v", p3)
 	}
+	if !p3.IsReply || p3.InReplyToID != "urn:li:activity:7534406945986969600" || p3.ConversationID != "urn:li:activity:7534406945986969600" {
+		t.Errorf("p3 comment-mention reply linkage = (isReply=%v, inReplyTo=%q, conv=%q)", p3.IsReply, p3.InReplyToID, p3.ConversationID)
+	}
 
-	p4 := res.Posts[3]
+	p4 := res.Posts[2]
 	if p4.RemoteID != "urn:li:activity:7534406945986969600" || p4.BodyText != "Full original feed update text" {
 		t.Errorf("p4 mismatch: %+v", p4)
 	}
@@ -648,8 +655,8 @@ func TestLinkedInParseNotificationCards(t *testing.T) {
 		t.Errorf("bare activity card = %+v", bp)
 	}
 
-	// Trailing possessive profile text without "View " prefix (live LinkedIn shape) cleans cleanly.
-	possessiveCard := []byte(`{
+	// Reaction noise card is filtered out, while possessive profile text on a real mention cleans cleanly.
+	reactionNoiseCard := []byte(`{
 		"data": {"paging": {"count": 1}},
 		"included": [
 			{
@@ -662,11 +669,29 @@ func TestLinkedInParseNotificationCards(t *testing.T) {
 			}
 		]
 	}`)
-	possRes, err := a.ParseResponse(src, "https://www.linkedin.com/voyager/api/voyagerIdentityDashNotificationCards", possessiveCard)
-	if err != nil || len(possRes.Posts) != 1 {
-		t.Fatalf("possessive card parse = (%+v, %v)", possRes, err)
+	reactRes, err := a.ParseResponse(src, "https://www.linkedin.com/voyager/api/voyagerIdentityDashNotificationCards", reactionNoiseCard)
+	if err != nil || len(reactRes.Posts) != 0 {
+		t.Fatalf("reaction noise card parse = (%+v, %v), want 0 posts", reactRes, err)
 	}
-	if possRes.Posts[0].AuthorName != "Bekah Hawrot Weigel" {
+
+	possessiveMentionCard := []byte(`{
+		"data": {"paging": {"count": 1}},
+		"included": [
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:202",
+				"publishedAt": 1765242000000,
+				"headline": {"text": "Bekah mentioned you in a post"},
+				"headerImage": {"accessibilityText": "Bekah Hawrot Weigel’s profile.", "actionTarget": "/in/bekahhw/"},
+				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3AugcPost%3A7534422222222222222/"}
+			}
+		]
+	}`)
+	possRes, err := a.ParseResponse(src, "https://www.linkedin.com/voyager/api/voyagerIdentityDashNotificationCards", possessiveMentionCard)
+	if err != nil || len(possRes.Posts) != 1 {
+		t.Fatalf("possessive mention card parse = (%+v, %v)", possRes, err)
+	}
+	if possRes.Posts[0].AuthorName != "Bekah Hawrot Weigel" || possRes.Posts[0].Permalink != "https://www.linkedin.com/feed/update/urn:li:ugcPost:7534422222222222222/" {
 		t.Errorf("possessive AuthorName = %q, want %q", possRes.Posts[0].AuthorName, "Bekah Hawrot Weigel")
 	}
 
@@ -691,7 +716,7 @@ func TestLinkedInParseNotificationCards(t *testing.T) {
 	// Non-mentions sources (like LinkedIn Recent feed) must ignore navbar notification cards
 	// so LinkedIn's background bell fetch never hijacks feed capture or blocks SDUI DOM capture.
 	followingSrc := model.Source{Platform: model.PlatformLinkedIn, Kind: model.KindFollowing}
-	feedRes, err := a.ParseResponse(followingSrc, "https://www.linkedin.com/voyager/api/voyagerIdentityDashNotificationCards", possessiveCard)
+	feedRes, err := a.ParseResponse(followingSrc, "https://www.linkedin.com/voyager/api/voyagerIdentityDashNotificationCards", possessiveMentionCard)
 	if err != nil {
 		t.Fatalf("following ParseResponse error: %v", err)
 	}
@@ -705,5 +730,330 @@ func TestLinkedInParseNotificationCards(t *testing.T) {
 	}
 	if len(mixedFeedRes.Posts) != 1 || mixedFeedRes.Posts[0].RemoteID != "urn:li:activity:7534406945986969600" {
 		t.Errorf("following mixed ParseResponse = %+v, want only real Update post", mixedFeedRes.Posts)
+	}
+}
+
+func TestLinkedInNotificationNoiseAndBellFiltering(t *testing.T) {
+	a := linkedin.New()
+	mentionsSrc := model.Source{Platform: model.PlatformLinkedIn, Kind: model.KindMentions}
+	repliesSrc := model.Source{Platform: model.PlatformLinkedIn, Kind: model.KindReplies}
+
+	payload := []byte(`{
+		"data": {"paging": {"count": 10}},
+		"included": [
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:REACTED_TO_YOUR_UPDATE:1",
+				"publishedAt": 1765240000000,
+				"headline": {"text": "Someone interacted with your post"},
+				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3Aactivity%3A1001/"}
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:react-mention",
+				"publishedAt": 1765240100000,
+				"headline": {"text": "Alice and 12 others reacted to a post that you were mentioned in"},
+				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3Aactivity%3A1002/?highlightedUpdateUrn=urn%3Ali%3Aactivity%3A1002&highlightedUpdateType=REACTED_TO_UPDATE_MENTIONING_YOU"}
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:views",
+				"publishedAt": 1765240200000,
+				"headline": {"text": "Your post reached 500 views"},
+				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3Aactivity%3A1003/"}
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:comment-1",
+				"publishedAt": 1765240300000,
+				"headline": {"text": "Han commented on your post"},
+				"contentPrimaryText": [{"text": "Great writeup!"}],
+				"headerImage": {"accessibilityText": "View Han Yuan’s profile", "actionTarget": "/in/han-yuan/"},
+				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3Aactivity%3A1004/?commentUrn=urn%3Ali%3Acomment%3A%28activity%3A1004%2C9001%29&highlightedUpdateType=COMMENTED_ON_YOUR_UPDATE"}
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:mention-1",
+				"publishedAt": 1765240400000,
+				"headline": {"text": "Dan mentioned you in a post"},
+				"contentPrimaryText": [{"text": "Check out this approach."}],
+				"headerImage": {"accessibilityText": "View Dan’s profile", "actionTarget": "/in/dan-dev/"},
+				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3AugcPost%3A1005/?highlightedUpdateUrn=urn%3Ali%3AugcPost%3A1005&highlightedUpdateType=MENTIONED_YOU_IN_THIS"}
+			}
+			,
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:LIKED_YOUR_UPDATE:1",
+				"publishedAt": 1765240500000,
+				"headline": {"text": "Someone interacted"},
+				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3Aactivity%3A1006/"}
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:CELEBRATED_YOUR_POST:1",
+				"publishedAt": 1765240501000,
+				"headline": {"text": "Someone cheered"},
+				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3Aactivity%3A1007/"}
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:VIEWED_YOUR_PROFILE:1",
+				"publishedAt": 1765240502000,
+				"headline": {"text": "Profile insight"},
+				"cardAction": {"actionTarget": "/me/profile-views/"}
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:IMPRESSION_STAT:1",
+				"publishedAt": 1765240503000,
+				"headline": {"text": "Weekly stats"},
+				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3Aactivity%3A1008/"}
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:FOLLOWED_YOU:1",
+				"publishedAt": 1765240504000,
+				"headline": {"text": "New follower"},
+				"cardAction": {"actionTarget": "/in/new-follower/"}
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:CONNECTED_WITH_YOU:1",
+				"publishedAt": 1765240505000,
+				"headline": {"text": "New connection"},
+				"cardAction": {"actionTarget": "/in/new-conn/"}
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:BIRTHDAY_WISH:1",
+				"publishedAt": 1765240506000,
+				"headline": {"text": "Say happy birthday"},
+				"cardAction": {"actionTarget": "/in/bday/"}
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:WORK_ANNIVERSARY_EVENT:1",
+				"publishedAt": 1765240507000,
+				"headline": {"text": "Congratulate on work anniversary"},
+				"cardAction": {"actionTarget": "/in/anniv/"}
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:JOB_ALERT:1",
+				"publishedAt": 1765240508000,
+				"headline": {"text": "New staff engineer roles"},
+				"cardAction": {"actionTarget": "/jobs/"}
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:JOB_RECOMMENDATION:1",
+				"publishedAt": 1765240509000,
+				"headline": {"text": "Jobs for you"},
+				"cardAction": {"actionTarget": "/jobs/"}
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:hl-noise-liked",
+				"publishedAt": 1765240510000,
+				"headline": {"text": "Bob liked your post"},
+				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3Aactivity%3A1009/"}
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:hl-noise-impr",
+				"publishedAt": 1765240511000,
+				"headline": {"text": "Your post got 1200 impressions"},
+				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3Aactivity%3A1010/"}
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:hl-noise-profile",
+				"publishedAt": 1765240512000,
+				"headline": {"text": "Carol viewed your profile"},
+				"cardAction": {"actionTarget": "/me/profile-views/"}
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:reply-1",
+				"publishedAt": 1765240600000,
+				"headline": {"text": "Eve replied to your comment"},
+				"contentPrimaryText": [{"text": "Totally agree!"}],
+				"headerImage": {"accessibilityText": "View Eve’s profile", "actionTarget": "/in/eve-dev/"},
+				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3Aactivity%3A1011/?dashCommentUrn=urn%3Ali%3Afsd_comment%3A%28999%2Curn%3Ali%3Aactivity%3A1011%29&highlightedUpdateType=REPLIED_TO_YOUR_COMMENT"}
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:tag-1",
+				"publishedAt": 1765240700000,
+				"headline": {"text": "Frank tagged you in a post"},
+				"contentPrimaryText": [{"text": "Great team effort."}],
+				"headerImage": {"accessibilityText": "View Frank’s profile", "actionTarget": "/in/frank-dev/"},
+				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3AugcPost%3A1012/?highlightedUpdateType=TAGGED_YOU"}
+			}
+		]
+	}`)
+
+	res, err := a.ParseResponse(mentionsSrc, "https://www.linkedin.com/voyager/api/voyagerIdentityDashNotificationCards?q=filterVanityName&filterVanityName=mentions_all", payload)
+	if err != nil {
+		t.Fatalf("ParseResponse filtered mentions error: %v", err)
+	}
+	if len(res.Posts) != 4 {
+		t.Fatalf("len(Posts) = %d, want 4 (comment + mention + reply + tag only): %+v", len(res.Posts), res.Posts)
+	}
+	if res.Posts[0].RemoteID != "urn:li:fsd_notificationCard:comment-1" ||
+		!res.Posts[0].IsReply ||
+		res.Posts[0].InReplyToID != "urn:li:activity:1004" ||
+		res.Posts[0].ConversationID != "urn:li:activity:1004" {
+		t.Errorf("comment card mismatch: %+v", res.Posts[0])
+	}
+	if res.Posts[1].RemoteID != "urn:li:fsd_notificationCard:mention-1" || res.Posts[1].IsReply {
+		t.Errorf("mention card mismatch: %+v", res.Posts[1])
+	}
+	if res.Posts[2].RemoteID != "urn:li:fsd_notificationCard:reply-1" ||
+		!res.Posts[2].IsReply ||
+		res.Posts[2].InReplyToID != "urn:li:activity:1011" ||
+		res.Posts[2].ConversationID != "urn:li:activity:1011" {
+		t.Errorf("reply card mismatch: %+v", res.Posts[2])
+	}
+	if res.Posts[3].RemoteID != "urn:li:fsd_notificationCard:tag-1" || res.Posts[3].IsReply {
+		t.Errorf("tag card mismatch: %+v", res.Posts[3])
+	}
+
+	// Unfiltered navbar bell responses must be skipped on KindMentions so SDUI DOM runs.
+	bellURLs := []string{
+		"https://www.linkedin.com/voyager/api/voyagerIdentityDashNotificationCards?decorationId=com.linkedin.voyager.dash.deco.identity.notifications.CardsCollection-58&count=10&q=filterVanityName",
+		"https://www.linkedin.com/voyager/api/voyagerIdentityDashNotificationCards?decorationId=test&count=10&q=filterVanityName&filterVanityName=all",
+	}
+	for _, bellURL := range bellURLs {
+		bellRes, err := a.ParseResponse(mentionsSrc, bellURL, payload)
+		if err != nil {
+			t.Fatalf("ParseResponse(%q) error: %v", bellURL, err)
+		}
+		if len(bellRes.Posts) != 0 {
+			t.Fatalf("unfiltered bell URL %q returned %d posts, want 0", bellURL, len(bellRes.Posts))
+		}
+	}
+
+	// NotificationFilter entity with vanityName: "all" in included[] must also skip notification cards.
+	withAllFilter := []byte(`{
+		"data": {"paging": {"count": 10}},
+		"included": [
+			{
+				"$type": "com.linkedin.voyager.dash.notifications.NotificationFilter",
+				"entityUrn": "urn:li:fsd_notificationFilter:all",
+				"vanityName": "all"
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:mention-bell",
+				"publishedAt": 1765240400000,
+				"headline": {"text": "Dan mentioned you in a post"},
+				"headerImage": {"accessibilityText": "View Dan’s profile", "actionTarget": "/in/dan-dev/"},
+				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3AugcPost%3A1005/?highlightedUpdateType=MENTIONED_YOU_IN_THIS"}
+			}
+		]
+	}`)
+	bellIncludedRes, err := a.ParseResponse(mentionsSrc, "https://www.linkedin.com/voyager/api/voyagerIdentityDashNotificationCards?decorationId=test", withAllFilter)
+	if err != nil {
+		t.Fatalf("ParseResponse(NotificationFilter all) error: %v", err)
+	}
+	if len(bellIncludedRes.Posts) != 0 {
+		t.Fatalf("NotificationFilter vanityName=all returned %d posts, want 0", len(bellIncludedRes.Posts))
+	}
+
+	// KindReplies also skips Voyager notification cards so ?filter=my_posts_comments SDUI DOM runs.
+	repliesBellRes, err := a.ParseResponse(repliesSrc, "https://www.linkedin.com/voyager/api/voyagerIdentityDashNotificationCards", payload)
+	if err != nil {
+		t.Fatalf("ParseResponse(replies) error: %v", err)
+	}
+	if len(repliesBellRes.Posts) != 0 {
+		t.Fatalf("KindReplies returned %d Voyager notification cards, want 0", len(repliesBellRes.Posts))
+	}
+}
+
+func TestLinkedInNotificationsAndCommentsDOMFallback(t *testing.T) {
+	a := linkedin.New()
+
+	jsReplies := a.DOMFallbackJS(model.Source{Kind: model.KindReplies})
+	jsMentions := a.DOMFallbackJS(model.Source{Kind: model.KindMentions})
+	if jsReplies == "" || jsMentions == "" || jsReplies == jsMentions {
+		t.Fatalf("expected distinct non-empty DOMFallbackJS for replies vs mentions")
+	}
+	for _, js := range []string{jsReplies, jsMentions} {
+		for _, want := range []string{"highlightedUpdateUrn", "commentUrn", "REACTED_TO_", "profile-displayphoto", "company-logo"} {
+			if !strings.Contains(js, want) {
+				t.Fatalf("notification DOMFallbackJS missing %q", want)
+			}
+		}
+		if _, err := exec.LookPath("node"); err == nil {
+			cmd := exec.Command("node", "-e", "new Function(process.argv[1])", js)
+			if out, err := cmd.CombinedOutput(); err != nil {
+				t.Fatalf("node syntax check failed: %v\n%s", err, string(out))
+			}
+		}
+	}
+
+	// ParseDOMFallback preserves commentUrn RemoteID, avatar, reply linkage, full permalink, and BodyText URLs.
+	rawDOM := []byte(`[
+		{
+			"remote_id": "urn:li:comment:(activity:7534406945986969600,7534407000000000000)",
+			"conversation_id": "urn:li:activity:7534406945986969600",
+			"in_reply_to_id": "urn:li:activity:7534406945986969600",
+			"is_reply": true,
+			"author_handle": "han-yuan",
+			"author_name": "Han-Shen (Han) Yuan",
+			"author_url": "https://www.linkedin.com/in/han-yuan/",
+			"author_avatar_url": "https://media.licdn.com/dms/image/profile-displayphoto-shrink_100_100/han.jpg",
+			"body_text": "Han-Shen (Han) Yuan commented on your post\n\nSee https://example.com/notes for details.",
+			"permalink": "https://www.linkedin.com/feed/update/urn:li:activity:7534406945986969600/?commentUrn=urn%3Ali%3Acomment%3A%28activity%3A7534406945986969600%2C7534407000000000000%29",
+			"published_at": "4d",
+			"outbound_urls": []
+		},
+		{
+			"remote_id": "notif:MENTIONED_YOU_IN_THIS:urn:li:ugcPost:7534500000000000000",
+			"is_reply": false,
+			"author_handle": "dan-dev",
+			"author_name": "Dan Dev",
+			"author_url": "https://www.linkedin.com/in/dan-dev/",
+			"author_avatar_url": "javascript:alert(1)",
+			"body_text": "Dan Dev mentioned you in a post",
+			"permalink": "https://www.linkedin.com/feed/update/urn:li:ugcPost:7534500000000000000/?highlightedUpdateType=MENTIONED_YOU_IN_THIS",
+			"published_at": "2w"
+		}
+	]`)
+
+	posts, err := a.ParseDOMFallback(model.Source{Kind: model.KindReplies}, rawDOM)
+	if err != nil {
+		t.Fatalf("ParseDOMFallback error: %v", err)
+	}
+	if len(posts) != 2 {
+		t.Fatalf("len(posts) = %d, want 2: %+v", len(posts), posts)
+	}
+	c := posts[0]
+	if c.RemoteID != "urn:li:comment:(activity:7534406945986969600,7534407000000000000)" {
+		t.Errorf("c.RemoteID = %q", c.RemoteID)
+	}
+	if !c.IsReply || c.InReplyToID != "urn:li:activity:7534406945986969600" || c.ConversationID != "urn:li:activity:7534406945986969600" {
+		t.Errorf("c reply linkage = (%v, %q, %q)", c.IsReply, c.InReplyToID, c.ConversationID)
+	}
+	if c.AuthorAvatarURL != "https://media.licdn.com/dms/image/profile-displayphoto-shrink_100_100/han.jpg" {
+		t.Errorf("c.AuthorAvatarURL = %q", c.AuthorAvatarURL)
+	}
+	if !strings.Contains(c.Permalink, "commentUrn=") {
+		t.Errorf("c.Permalink = %q, want full commentUrn permalink", c.Permalink)
+	}
+	if len(c.OutboundURLs) != 1 || c.OutboundURLs[0].ResolvedURL != "https://example.com/notes" {
+		t.Errorf("c.OutboundURLs = %+v, want extracted https://example.com/notes from BodyText", c.OutboundURLs)
+	}
+	if c.PublishedAt.IsZero() {
+		t.Errorf("c.PublishedAt is zero")
+	}
+
+	m := posts[1]
+	if m.IsReply || m.AuthorAvatarURL != "" {
+		t.Errorf("mention post mismatch (expected IsReply=false and sanitized empty avatar): %+v", m)
+	}
+	if m.PublishedAt.IsZero() {
+		t.Errorf("m.PublishedAt is zero")
 	}
 }

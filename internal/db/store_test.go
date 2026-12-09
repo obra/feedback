@@ -97,8 +97,8 @@ func TestOpenPragmasSeedsAndReopenIdempotence(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListSources: %v", err)
 	}
-	if len(allSources) != 8 {
-		t.Fatalf("len(starter sources) = %d, want 8", len(allSources))
+	if len(allSources) != 9 {
+		t.Fatalf("len(starter sources) = %d, want 9", len(allSources))
 	}
 	for _, want := range []struct{ p, s string }{
 		{model.PlatformX, "following"},
@@ -109,6 +109,7 @@ func TestOpenPragmasSeedsAndReopenIdempotence(t *testing.T) {
 		{model.PlatformThreads, "replies"},
 		{model.PlatformLinkedIn, "following"},
 		{model.PlatformLinkedIn, "mentions"},
+		{model.PlatformLinkedIn, "replies"},
 	} {
 		src, err := st.GetSourceBySlug(ctx, want.p, want.s)
 		if err != nil {
@@ -125,6 +126,14 @@ func TestOpenPragmasSeedsAndReopenIdempotence(t *testing.T) {
 	}
 	if repliesSrc.Title != "Threads Replies" || !repliesSrc.Enabled || repliesSrc.IntervalMinSec != 600 || repliesSrc.IntervalMaxSec != 1200 {
 		t.Errorf("unexpected threads/replies starter source: %+v", repliesSrc)
+	}
+
+	liRepliesSrc, err := st.GetSourceBySlug(ctx, model.PlatformLinkedIn, "replies")
+	if err != nil {
+		t.Fatalf("get linkedin/replies: %v", err)
+	}
+	if liRepliesSrc.Title != "LinkedIn Comments" || !liRepliesSrc.Enabled || liRepliesSrc.IntervalMinSec != 900 || liRepliesSrc.IntervalMaxSec != 1800 {
+		t.Errorf("unexpected linkedin/replies starter source: %+v", liRepliesSrc)
 	}
 
 	// Delete one starter source and reopen DB to verify idempotence.
@@ -204,6 +213,58 @@ func TestThreadsRepliesUpgradeSeedingIdempotence(t *testing.T) {
 	defer st3.Close()
 	if _, err := st3.GetSourceBySlug(ctx, model.PlatformThreads, "replies"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("deleted threads/replies came back on reopen: err=%v", err)
+	}
+}
+
+func TestLinkedInRepliesUpgradeSeedingIdempotence(t *testing.T) {
+	ctx := context.Background()
+	st, path := openTestStore(t)
+
+	// Simulate an existing pre-upgrade DB: starter_sources_seeded='1', no linkedin/replies row, no linkedin_replies_seeded setting.
+	if replies, err := st.GetSourceBySlug(ctx, model.PlatformLinkedIn, "replies"); err == nil {
+		if err := st.DeleteSource(ctx, replies.ID); err != nil {
+			t.Fatalf("DeleteSource(linkedin/replies): %v", err)
+		}
+	}
+	if _, err := st.db.ExecContext(ctx, `DELETE FROM settings WHERE key = 'linkedin_replies_seeded'`); err != nil {
+		t.Fatalf("delete linkedin_replies_seeded setting: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	// Reopen DB -> LinkedIn Comments should be seeded automatically once.
+	st2, err := Open(path)
+	if err != nil {
+		t.Fatalf("re-Open(%q): %v", path, err)
+	}
+	replies2, err := st2.GetSourceBySlug(ctx, model.PlatformLinkedIn, "replies")
+	if err != nil {
+		_ = st2.Close()
+		t.Fatalf("expected linkedin/replies seeded on upgrade: %v", err)
+	}
+	if replies2.Kind != model.KindReplies || replies2.Title != "LinkedIn Comments" || !replies2.Enabled || replies2.IntervalMinSec != 900 || replies2.IntervalMaxSec != 1800 {
+		t.Errorf("upgraded linkedin/replies mismatch: %+v", replies2)
+	}
+	flag, ok, err := st2.GetSetting(ctx, "linkedin_replies_seeded")
+	if err != nil || !ok || flag != "1" {
+		t.Errorf("linkedin_replies_seeded = (%q, %v, %v), want (\"1\", true, nil)", flag, ok, err)
+	}
+
+	// Delete linkedin/replies and reopen -> must NOT recreate it.
+	if err := st2.DeleteSource(ctx, replies2.ID); err != nil {
+		t.Fatalf("DeleteSource after upgrade: %v", err)
+	}
+	if err := st2.Close(); err != nil {
+		t.Fatalf("Close st2: %v", err)
+	}
+	st3, err := Open(path)
+	if err != nil {
+		t.Fatalf("re-Open st3: %v", err)
+	}
+	defer st3.Close()
+	if _, err := st3.GetSourceBySlug(ctx, model.PlatformLinkedIn, "replies"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("deleted linkedin/replies came back on reopen: err=%v", err)
 	}
 }
 

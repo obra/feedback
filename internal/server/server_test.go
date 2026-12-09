@@ -1885,4 +1885,35 @@ func TestPreviewAPIAuthValidationAndScopes(t *testing.T) {
 	if recReplies.Code != http.StatusCreated {
 		t.Fatalf("POST threads replies source = %d, want 201 (body=%s)", recReplies.Code, recReplies.Body.String())
 	}
+
+	// 6. Creating a linkedin replies (Comments) source via API succeeds with 900..1800 default intervals,
+	// and app.js includes "replies" under linkedin.
+	recLIReplies := doJSONReq(t, env.handler, http.MethodPost, "http://localhost:8090/api/sources", map[string]any{
+		"platform": "linkedin",
+		"kind":     "replies",
+		"title":    "LinkedIn Comments Extra",
+		"slug":     "comments-extra",
+	}, cookie)
+	if recLIReplies.Code != http.StatusCreated {
+		t.Fatalf("POST linkedin replies source = %d, want 201 (body=%s)", recLIReplies.Code, recLIReplies.Body.String())
+	}
+	var liReplies model.Source
+	if err := json.Unmarshal(recLIReplies.Body.Bytes(), &liReplies); err != nil {
+		t.Fatalf("decode linkedin replies source: %v", err)
+	}
+	if liReplies.IntervalMinSec != 900 || liReplies.IntervalMaxSec != 1800 {
+		t.Fatalf("linkedin replies default intervals = (%d, %d), want (900, 1800)", liReplies.IntervalMinSec, liReplies.IntervalMaxSec)
+	}
+
+	recJS := doJSONReq(t, env.handler, http.MethodGet, "http://localhost:8090/static/app.js", nil, cookie)
+	if recJS.Code != http.StatusOK {
+		t.Fatalf("GET /static/app.js = %d", recJS.Code)
+	}
+	js := recJS.Body.String()
+	if !strings.Contains(js, `linkedin: ["following", "mentions", "replies", "profile", "search"]`) {
+		t.Errorf("app.js missing replies in PLATFORM_KINDS.linkedin")
+	}
+	if !strings.Contains(js, `replies: [15, 30]`) {
+		t.Errorf("app.js missing replies: [15, 30] in DEFAULT_INTERVALS.linkedin")
+	}
 }

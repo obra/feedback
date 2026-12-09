@@ -22,7 +22,7 @@
   const PLATFORM_KINDS = {
     x: ["following", "mentions", "bookmarks", "list", "profile", "search"],
     threads: ["following", "mentions", "replies", "profile", "search"],
-    linkedin: ["following", "mentions", "profile", "search"],
+    linkedin: ["following", "mentions", "replies", "profile", "search"],
   };
 
   const DEFAULT_INTERVALS = {
@@ -44,6 +44,7 @@
     linkedin: {
       following: [25, 45],
       mentions: [35, 60],
+      replies: [15, 30],
       profile: [35, 60],
       search: [35, 60],
     },

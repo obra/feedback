@@ -237,6 +237,26 @@ func (s *Store) seedFirstBoot(ctx context.Context) error {
 		return fmt.Errorf("check threads_replies_seeded: %w", err)
 	}
 
+	var liRepliesSeeded string
+	err = tx.QueryRowContext(ctx, `SELECT value FROM settings WHERE key = 'linkedin_replies_seeded'`).Scan(&liRepliesSeeded)
+	if errors.Is(err, sql.ErrNoRows) || liRepliesSeeded == "" {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR IGNORE INTO sources (platform, kind, title, slug, target, search_sort, enabled, interval_min_sec, interval_max_sec, created_at, updated_at)
+			VALUES (?, ?, ?, ?, '', '', 1, ?, ?, ?, ?)
+		`, model.PlatformLinkedIn, model.KindReplies, "LinkedIn Comments", "replies", 900, 1800, nowStr, nowStr); err != nil {
+			return fmt.Errorf("seed source linkedin/replies: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO settings (key, value, updated_at)
+			VALUES ('linkedin_replies_seeded', '1', ?)
+			ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+		`, nowStr); err != nil {
+			return fmt.Errorf("mark linkedin_replies_seeded: %w", err)
+		}
+	} else if err != nil {
+		return fmt.Errorf("check linkedin_replies_seeded: %w", err)
+	}
+
 	if err := ensureSecretTx(ctx, tx, "session_secret", nowStr, func() (string, error) {
 		return randomHex(32)
 	}); err != nil {

@@ -1428,10 +1428,14 @@ func defaultIntervalFor(platform, kind string) (int, int) {
 			return 1200, 2400
 		}
 	case model.PlatformLinkedIn:
-		if kind == model.KindFollowing {
+		switch kind {
+		case model.KindFollowing:
 			return 1500, 2700
+		case model.KindReplies:
+			return 900, 1800
+		default:
+			return 2100, 3600
 		}
-		return 2100, 3600
 	default:
 		return 900, 1800
 	}
