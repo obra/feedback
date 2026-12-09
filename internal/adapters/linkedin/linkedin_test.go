@@ -382,6 +382,19 @@ func TestLinkedInDetectChallengeAndDOMFallback(t *testing.T) {
 			t.Fatalf("DOMFallbackJS missing %q: %s", want, js)
 		}
 	}
+	// Finding 1: JS must NOT use componentkey FeedType_ stripping as remote_id.
+	if strings.Contains(js, `FeedType_`) {
+		t.Fatalf("DOMFallbackJS must not use ephemeral componentkey FeedType_ stripping for remote_id")
+	}
+	// Finding 5: JS must check /feed/update/ & /posts/ links BEFORE innerHTML URN fallback, and must skip Promoted cards.
+	linkIdx := strings.Index(js, `a[href*="/feed/update/"]`)
+	innerIdx := strings.Index(js, `el.innerHTML`)
+	if linkIdx < 0 || innerIdx < 0 || linkIdx > innerIdx {
+		t.Fatalf("DOMFallbackJS must check /feed/update/ and /posts/ links before innerHTML URN scan (linkIdx=%d, innerIdx=%d)", linkIdx, innerIdx)
+	}
+	if !strings.Contains(js, `"promoted"`) {
+		t.Fatalf("DOMFallbackJS must check for Promoted cards")
+	}
 
 	rawDOM := readFixture(t, "dom_fallback.json")
 	posts, err := a.ParseDOMFallback(model.Source{Kind: model.KindFollowing}, rawDOM)
@@ -421,14 +434,35 @@ func TestLinkedInDetectChallengeAndDOMFallback(t *testing.T) {
 			"media": [
 				{"kind": "video_poster", "source_url": "https://media.licdn.com/dms/videocover/123.jpg"}
 			]
+		},
+		{
+			"remote_id": "",
+			"author_handle": "",
+			"author_name": "",
+			"body_text": "",
+			"permalink": "https://www.linkedin.com/feed/",
+			"media": [
+				{"kind": "image", "source_url": "https://media.licdn.com/dms/image/media-only.jpg"}
+			]
+		},
+		{
+			"remote_id": "",
+			"author_handle": "",
+			"author_name": "",
+			"body_text": "",
+			"permalink": "https://www.linkedin.com/feed/",
+			"outbound_urls": [
+				{"raw_url": "https://www.linkedin.com/safety/go/?url=https%3A%2F%2Fexample.org%2Flink-only", "resolved_url": "https://www.linkedin.com/safety/go/?url=https%3A%2F%2Fexample.org%2Flink-only"},
+				{"raw_url": "https://www.linkedin.com/safety/go/?url=javascript%3Aalert(1)", "resolved_url": "https://www.linkedin.com/safety/go/?url=javascript%3Aalert(1)"}
+			]
 		}
 	]`)
 	sduiPosts, err := a.ParseDOMFallback(model.Source{Kind: model.KindFollowing}, sduiDOM)
 	if err != nil {
 		t.Fatalf("ParseDOMFallback(sdui) error: %v", err)
 	}
-	if len(sduiPosts) != 2 {
-		t.Fatalf("len(sduiPosts) = %d, want 2: %+v", len(sduiPosts), sduiPosts)
+	if len(sduiPosts) != 4 {
+		t.Fatalf("len(sduiPosts) = %d, want 4: %+v", len(sduiPosts), sduiPosts)
 	}
 	if sduiPosts[0].AuthorHandle != "brianelliott" || sduiPosts[0].PublishedAt.IsZero() {
 		t.Errorf("sduiPosts[0] = %+v", sduiPosts[0])
@@ -438,6 +472,12 @@ func TestLinkedInDetectChallengeAndDOMFallback(t *testing.T) {
 	}
 	if sduiPosts[1].RemoteID == "" || sduiPosts[1].Permalink != "https://www.linkedin.com/feed/" || sduiPosts[1].PublishedAt.IsZero() {
 		t.Errorf("sduiPosts[1] = %+v", sduiPosts[1])
+	}
+	if sduiPosts[2].RemoteID == "" || !strings.HasPrefix(sduiPosts[2].RemoteID, "sdui-") {
+		t.Errorf("media-only sduiPosts[2] dropped or missing sdui- ID: %+v", sduiPosts[2])
+	}
+	if sduiPosts[3].RemoteID == "" || !strings.HasPrefix(sduiPosts[3].RemoteID, "sdui-") || len(sduiPosts[3].OutboundURLs) != 1 || sduiPosts[3].OutboundURLs[0].ResolvedURL != "https://example.org/link-only" {
+		t.Errorf("link-only sduiPosts[3] = %+v", sduiPosts[3])
 	}
 }
 
@@ -449,7 +489,9 @@ func TestLinkedInParseNotificationCards(t *testing.T) {
 		"data": {
 			"*elements": [
 				"urn:li:fsd_notificationCard:101",
-				"urn:li:fsd_notificationCard:102"
+				"urn:li:fsd_notificationCard:102",
+				"urn:li:fsd_notificationCard:103",
+				"urn:li:fsd_update:(urn:li:activity:7534406945986969600,FEED_DETAIL,EMPTY,DEFAULT,false)"
 			]
 		},
 		"included": [
@@ -466,10 +508,11 @@ func TestLinkedInParseNotificationCards(t *testing.T) {
 				"contentSecondaryText": {"text": "3 replies"},
 				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3Aactivity%3A7534406945986969600"},
 				"headerImage": {
-					"accessibilityText": "Alice Engineer",
+					"accessibilityText": "View Alice Engineer’s profile",
 					"actionTarget": "/in/alice-eng/",
 					"attributes": [{
 						"detailData": {
+							"*profile": "urn:li:fsd_profile:alice",
 							"nonEntityProfilePicture": {
 								"vectorImage": {
 									"rootUrl": "https://media.licdn.com/avatars/",
@@ -491,6 +534,13 @@ func TestLinkedInParseNotificationCards(t *testing.T) {
 				"*socialActivityCounts": "urn:li:fsd_socialActivityCounts:urn:li:activity:7534406945986969600"
 			},
 			{
+				"$type": "com.linkedin.voyager.dash.identity.profile.Profile",
+				"entityUrn": "urn:li:fsd_profile:alice",
+				"firstName": "Alice",
+				"lastName": "Engineer",
+				"publicIdentifier": "alice-eng"
+			},
+			{
 				"$type": "com.linkedin.voyager.dash.social.SocialActivityCounts",
 				"entityUrn": "urn:li:fsd_socialActivityCounts:urn:li:activity:7534406945986969600",
 				"numLikes": 17,
@@ -504,6 +554,25 @@ func TestLinkedInParseNotificationCards(t *testing.T) {
 				"publishedAt": 1765239000000,
 				"headline": {"text": "Your post reached 500 views"},
 				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3AugcPost%3A7534409999999999999/"}
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:103",
+				"objectUrn": "urn:li:comment:(urn:li:activity:7534406945986969600,7534407111111111111)",
+				"publishedAt": 1765240500000,
+				"headline": {"text": "Bob Mentioned you on the same post"},
+				"headerImage": {
+					"accessibilityText": "Photo of Bob Smith",
+					"actionTarget": "javascript:alert(1)"
+				},
+				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3Aactivity%3A7534406945986969600"}
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.feed.Update",
+				"entityUrn": "urn:li:fsd_update:(urn:li:activity:7534406945986969600,FEED_DETAIL,EMPTY,DEFAULT,false)",
+				"metadata": {"backendUrn": "urn:li:activity:7534406945986969600", "createdAt": 1765238000000},
+				"actor": {"name": {"text": "Post Author"}, "navigationContext": {"actionTarget": "https://www.linkedin.com/in/post-author/"}},
+				"commentary": {"text": {"text": "Full original feed update text"}}
 			}
 		]
 	}`)
@@ -512,13 +581,13 @@ func TestLinkedInParseNotificationCards(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ParseResponse error: %v", err)
 	}
-	if len(res.Posts) != 2 {
-		t.Fatalf("len(Posts) = %d, want 2: %+v", len(res.Posts), res.Posts)
+	if len(res.Posts) != 4 {
+		t.Fatalf("len(Posts) = %d, want 4 (2 cards on same post + 1 ugcPost card + 1 full update): %+v", len(res.Posts), res.Posts)
 	}
 
 	p1 := res.Posts[0]
-	if p1.RemoteID != "urn:li:activity:7534406945986969600" {
-		t.Errorf("p1 RemoteID = %q, want urn:li:activity:7534406945986969600", p1.RemoteID)
+	if p1.RemoteID != "urn:li:fsd_notificationCard:101" {
+		t.Errorf("p1 RemoteID = %q, want urn:li:fsd_notificationCard:101", p1.RemoteID)
 	}
 	if !strings.Contains(p1.BodyText, "Alice Engineer commented on your post") ||
 		!strings.Contains(p1.BodyText, "Great point about SQLite WAL checkpoints.") ||
@@ -542,27 +611,40 @@ func TestLinkedInParseNotificationCards(t *testing.T) {
 	}
 
 	p2 := res.Posts[1]
-	if p2.RemoteID != "urn:li:ugcPost:7534409999999999999" || p2.AuthorName != "LinkedIn" || p2.Permalink != "https://www.linkedin.com/feed/update/urn:li:ugcPost:7534409999999999999/" {
+	if p2.RemoteID != "urn:li:fsd_notificationCard:102" || p2.AuthorName != "LinkedIn" || p2.Permalink != "https://www.linkedin.com/feed/update/urn:li:ugcPost:7534409999999999999/" {
 		t.Errorf("p2 mismatch: %+v", p2)
 	}
 
-	// Fallback to included[] when data does not list *elements.
-	incOnly := []byte(`{
+	p3 := res.Posts[2]
+	if p3.RemoteID != "urn:li:fsd_notificationCard:103" || p3.AuthorName != "Bob Smith" || p3.AuthorURL != "" || p3.Permalink != "https://www.linkedin.com/feed/update/urn:li:activity:7534406945986969600" {
+		t.Errorf("p3 mismatch: %+v", p3)
+	}
+
+	p4 := res.Posts[3]
+	if p4.RemoteID != "urn:li:activity:7534406945986969600" || p4.BodyText != "Full original feed update text" {
+		t.Errorf("p4 mismatch: %+v", p4)
+	}
+
+	// Fallback to bare activity objectUrn without entityUrn gets notif: prefix and rejects javascript: actionTarget.
+	bareFallback := []byte(`{
 		"data": {"paging": {"count": 10}},
 		"included": [
 			{
 				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
-				"entityUrn": "urn:li:fsd_notificationCard:201",
 				"objectUrn": "urn:li:activity:7534411111111111111",
 				"publishedAt": 1765241000000,
 				"headline": {"text": "Bob mentioned you"},
-				"headerImage": {"accessibilityText": "Bob Curator", "actionTarget": "/in/bob-curator/"},
-				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3Aactivity%3A7534411111111111111"}
+				"headerImage": {"accessibilityText": "View Bob Curator’s profile", "actionTarget": "/in/bob-curator/"},
+				"cardAction": {"actionTarget": "javascript:alert(1)"}
 			}
 		]
 	}`)
-	incRes, err := a.ParseResponse(src, "https://www.linkedin.com/voyager/api/voyagerNotificationsDash", incOnly)
-	if err != nil || len(incRes.Posts) != 1 || incRes.Posts[0].RemoteID != "urn:li:activity:7534411111111111111" || incRes.Posts[0].AuthorHandle != "bob-curator" {
-		t.Fatalf("included-only card parse = (%+v, %v)", incRes, err)
+	bareRes, err := a.ParseResponse(src, "https://www.linkedin.com/voyager/api/voyagerNotificationsDash", bareFallback)
+	if err != nil || len(bareRes.Posts) != 1 {
+		t.Fatalf("bare activity card parse = (%+v, %v)", bareRes, err)
+	}
+	bp := bareRes.Posts[0]
+	if bp.RemoteID != "notif:urn:li:activity:7534411111111111111" || bp.AuthorName != "Bob Curator" || bp.AuthorHandle != "bob-curator" || bp.Permalink != "https://www.linkedin.com/feed/update/urn:li:activity:7534411111111111111/" {
+		t.Errorf("bare activity card = %+v", bp)
 	}
 }

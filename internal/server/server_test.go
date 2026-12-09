@@ -1443,7 +1443,7 @@ func TestPreviewsPageAuthLinksAndZeroEmdashes(t *testing.T) {
 		t.Fatalf("GET /static/app.js = %d", recJS.Code)
 	}
 	jsBody := recJS.Body.String()
-	for _, want := range []string{`/previews?scope=platform&platform=`, `/previews?scope=source&source_id=`, `"replies"`, `stored_item_count`, `stored_total`, `feed_default_limit`, `preview-limit`, ` stored`, `last: `, `Feeds serve latest `} {
+	for _, want := range []string{`/previews?scope=platform&platform=`, `/previews?scope=source&source_id=`, `"replies"`, `Not required for Replies`, `refreshAll(false)`, `stored_item_count`, `stored_total`, `feed_default_limit`, `preview-limit`, ` stored`, `last: `, `entryLabel`, `stored post`, `Feeds serve latest `} {
 		if !strings.Contains(jsBody, want) {
 			t.Errorf("app.js missing %q", want)
 		}

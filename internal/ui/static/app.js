@@ -52,7 +52,7 @@
   const TARGET_HINTS = {
     following: { placeholder: "Not required for Following", required: false },
     mentions: { placeholder: "Not required for Mentions", required: false },
-    replies: { placeholder: "Optional", required: false },
+    replies: { placeholder: "Not required for Replies", required: false },
     bookmarks: { placeholder: "Not required for Bookmarks", required: false },
     list: { placeholder: "Numeric list ID or https://x.com/i/lists/12345", required: true },
     profile_x: { placeholder: "@handle or https://x.com/handle", required: true },
@@ -1082,7 +1082,9 @@
         if (data.scope === "status") {
           $("preview-meta").textContent = (stored === 0 ? "0 events" : "Showing " + shown + " of " + stored + " events") + (data.subtitle ? " \u00b7 " + data.subtitle : "");
         } else {
-          $("preview-meta").textContent = (stored === 0 ? "0 stored posts" : "Showing " + shown + " of " + stored + " stored posts") + " \u00b7 Feeds serve latest " + defLimit + " (?limit=1..500)";
+          const entryLabel = shown === 1 ? "entry" : "entries";
+          const postLabel = stored === 1 ? "stored post" : "stored posts";
+          $("preview-meta").textContent = (stored === 0 ? "0 stored posts" : "Showing " + shown + " " + entryLabel + " from " + stored + " " + postLabel) + " \u00b7 Feeds serve latest " + defLimit + " (?limit=1..500)";
         }
         $("preview-atom").textContent = data.atom_xml || ""; $("preview-json").textContent = data.json_feed || ""; copyAtomBtn.disabled = !data.atom_url; copyJsonBtn.disabled = !data.json_url; renderCards(data);
       } catch (err) {
@@ -1098,7 +1100,7 @@
       catch (err) { if (err.status === 401) { window.location.href = "/login"; return; } showNotice(noticeEl, err.message, "err"); }
     }
     document.querySelectorAll("[data-preview-tab]").forEach(function (btn) { btn.addEventListener("click", function () { setTab(btn.dataset.previewTab); }); });
-    $("preview-refresh-btn").addEventListener("click", refreshAll);
+    $("preview-refresh-btn").addEventListener("click", function () { refreshAll(false); });
     if (limitSelect) limitSelect.addEventListener("change", function () { activeLimit = limitSelect.value || "25"; loadPreview(activeSpec, true); });
     copyAtomBtn.addEventListener("click", function () { if (currentPreview && currentPreview.atom_url) copyText(currentPreview.atom_url, copyAtomBtn); });
     copyJsonBtn.addEventListener("click", function () { if (currentPreview && currentPreview.json_url) copyText(currentPreview.json_url, copyJsonBtn); });

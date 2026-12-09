@@ -363,37 +363,54 @@ func decodeThreadsDocuments(trimmed string) ([]any, error) {
 		return []any{single}, nil
 	}
 
-	var roots []any
+	var decRoots []any
+	var decErr error
 	dec := json.NewDecoder(strings.NewReader(trimmed))
 	for {
 		var doc any
 		if err := dec.Decode(&doc); err != nil {
 			if errors.Is(err, io.EOF) {
-				return roots, nil
+				break
 			}
+			decErr = err
 			break
 		}
 		if doc != nil {
-			roots = append(roots, doc)
+			decRoots = append(decRoots, doc)
 		}
 	}
+	if decErr == nil {
+		return decRoots, nil
+	}
 
-	lines := strings.Split(trimmed, "\n")
-	roots = nil
-	for _, line := range lines {
+	var lineRoots []any
+	var firstErr error
+	for _, line := range strings.Split(trimmed, "\n") {
 		cleanLine := stripXSSIPrefix(line)
 		if cleanLine == "" {
 			continue
 		}
 		var doc any
 		if err := json.Unmarshal([]byte(cleanLine), &doc); err != nil {
-			return nil, fmt.Errorf("decode threads json: %w", err)
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
 		}
 		if doc != nil {
-			roots = append(roots, doc)
+			lineRoots = append(lineRoots, doc)
 		}
 	}
-	return roots, nil
+	if len(lineRoots) >= len(decRoots) && len(lineRoots) > 0 {
+		return lineRoots, nil
+	}
+	if len(decRoots) > 0 {
+		return decRoots, nil
+	}
+	if firstErr != nil {
+		return nil, fmt.Errorf("decode threads json: %w", firstErr)
+	}
+	return nil, fmt.Errorf("decode threads json: %w", decErr)
 }
 
 func walkThreads(v any, addPost func(model.CapturedPost, bool)) {
@@ -403,12 +420,14 @@ func walkThreads(v any, addPost func(model.CapturedPost, bool)) {
 			parseThreadItems(items, addPost)
 			return
 		}
-		if looksLikeNotification(node) {
-			p, ok := parseNotification(node)
-			if ok && p.ConversationID == "" {
-				p.ConversationID = p.RemoteID
+		if isNotificationNode(node) {
+			if looksLikeNotification(node) {
+				p, ok := parseNotification(node)
+				if ok && p.ConversationID == "" {
+					p.ConversationID = p.RemoteID
+				}
+				addPost(p, ok)
 			}
-			addPost(p, ok)
 			return
 		}
 		if looksLikePost(node) {
@@ -434,14 +453,34 @@ func walkThreads(v any, addPost func(model.CapturedPost, bool)) {
 	}
 }
 
-func looksLikeNotification(m map[string]any) bool {
+func isNotificationNode(m map[string]any) bool {
 	if asMap(m["ufi_media"]) != nil {
 		return true
 	}
-	if strings.TrimSpace(asString(m["notif_name"])) != "" && strings.Contains(asString(m["destination"]), "/post/") {
-		return extractNotifText(m["body"]) != "" ||
-			extractNotifText(m["subtitle"]) != "" ||
-			extractNotifText(m["title"]) != ""
+	if asString(m["__typename"]) == "XDTTextAppNotification" {
+		return true
+	}
+	return strings.TrimSpace(asString(m["notif_name"])) != ""
+}
+
+func looksLikeNotification(m map[string]any) bool {
+	notifName := strings.ToLower(strings.TrimSpace(asString(m["notif_name"])))
+	for _, skip := range []string{"like", "follow", "repost", "impression"} {
+		if strings.Contains(notifName, skip) {
+			return false
+		}
+	}
+	hasBodyOrSub := strings.TrimSpace(extractNotifText(m["body"])) != "" ||
+		strings.TrimSpace(extractNotifText(m["subtitle"])) != ""
+	hasIntent := strings.Contains(notifName, "reply") ||
+		strings.Contains(notifName, "mention") ||
+		strings.Contains(notifName, "quote")
+
+	if asMap(m["ufi_media"]) != nil {
+		return hasIntent || hasBodyOrSub
+	}
+	if notifName != "" && strings.Contains(asString(m["destination"]), "/post/") {
+		return hasBodyOrSub || strings.TrimSpace(extractNotifText(m["title"])) != ""
 	}
 	return false
 }
@@ -487,12 +526,16 @@ func parseNotification(node map[string]any) (model.CapturedPost, bool) {
 	bodyText := firstNonEmpty(
 		extractNotifText(node["body"]),
 		extractNotifText(node["subtitle"]),
-		extractNotifText(node["title"]),
 		extractCaptionText(ufiMedia),
+		extractNotifText(node["title"]),
 	)
 
 	postSlug := firstNonEmpty(asString(ufiMedia["code"]), destCode, remoteID)
-	permalink := fmt.Sprintf("https://www.threads.com/@%s/post/%s", handle, postSlug)
+	permalinkHandle := handle
+	if ufiMedia == nil && postSlug == destCode && destHandle != "" {
+		permalinkHandle = destHandle
+	}
+	permalink := fmt.Sprintf("https://www.threads.com/@%s/post/%s", permalinkHandle, postSlug)
 	pubAt := parseUnixSec(ufiMedia["taken_at"])
 	if pubAt.IsZero() {
 		pubAt = parseUnixSec(node["timestamp"])

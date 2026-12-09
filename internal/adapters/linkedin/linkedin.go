@@ -299,15 +299,21 @@ func (a *Adapter) DOMFallbackJS(src model.Source) string {
   }
   for (const el of nodes) {
     if (el.querySelector('[data-testid="share-box"], .share-box-feed-entry__trigger')) continue;
+    const sduiTextEl = el.querySelector('[data-testid="expandable-text-box"]');
+    let isPromoted = false;
+    for (const metaNode of el.querySelectorAll("span, p")) {
+      if (sduiTextEl && sduiTextEl.contains(metaNode)) continue;
+      if ((metaNode.textContent || "").trim().toLowerCase() === "promoted") {
+        isPromoted = true;
+        break;
+      }
+    }
+    if (isPromoted) continue;
     const ck = el.getAttribute("componentkey") || "";
     let urn = el.getAttribute("data-urn") || el.getAttribute("data-id") || "";
     if (!urn && ck) {
       const cm = ck.match(urnRe);
       if (cm) urn = cm[0];
-    }
-    if (!urn) {
-      const hm = (el.innerHTML || "").match(urnRe);
-      if (hm) urn = hm[0];
     }
     let linkPerm = "";
     for (const pl of el.querySelectorAll('a[href*="/feed/update/"], a[href*="/posts/"]')) {
@@ -325,7 +331,10 @@ func (a *Adapter) DOMFallbackJS(src model.Source) string {
         }
       }
     }
-    const sduiTextEl = el.querySelector('[data-testid="expandable-text-box"]');
+    if (!urn) {
+      const hm = (el.innerHTML || "").match(urnRe);
+      if (hm) urn = hm[0];
+    }
     const legacyTextEl = el.querySelector('.update-components-text, .feed-shared-update-v2__description');
     const bodyText = sduiTextEl ? (sduiTextEl.textContent || "").trim() : (legacyTextEl ? (legacyTextEl.innerText || "").trim() : "");
     const actorLinks = Array.from(el.querySelectorAll('a[href*="/in/"], a[href*="/company/"]')).filter((a) => !sduiTextEl || !sduiTextEl.contains(a));
@@ -345,11 +354,6 @@ func (a *Adapter) DOMFallbackJS(src model.Source) string {
       }
     }
     if (!authorName) authorName = authorHandle;
-    let remoteID = urn;
-    if (!remoteID && ck) {
-      const stripped = ck.replace(/^update-card-(?:focus-?)?/, "").replace(/[-_]?FeedType_.*$/, "").replace(/^[-_]+|[-_]+$/g, "");
-      if (stripped) remoteID = stripped;
-    }
     const media = [];
     const seenMedia = new Set();
     function addMedia(src, alt, isVid) {
@@ -372,10 +376,6 @@ func (a *Adapter) DOMFallbackJS(src model.Source) string {
     for (const vid of el.querySelectorAll("video[poster]")) {
       if (vid.poster) addMedia(vid.poster, "", true);
     }
-    if (!remoteID && (authorHandle || bodyText || media.length > 0)) {
-      remoteID = hashText((authorHandle || authorName) + "|" + (bodyText.slice(0, 120) || (media[0] && media[0].source_url) || ""));
-    }
-    if (!remoteID || seen.has(remoteID)) continue;
     const outbound = [];
     const seenOut = new Set();
     function addOut(rawUrl, resUrl) {
@@ -389,15 +389,21 @@ func (a *Adapter) DOMFallbackJS(src model.Source) string {
       if (!rawHref) continue;
       try {
         const u = new URL(rawHref, "https://www.linkedin.com");
-        if (u.pathname.includes("/safety/go")) {
-          const target = u.searchParams.get("url");
-          if (target && /^https?:\/\//i.test(target)) {
-            addOut(rawHref, target);
+        const host = u.hostname.toLowerCase();
+        const isLI = host === "linkedin.com" || host.endsWith(".linkedin.com");
+        if (isLI && u.pathname.includes("/safety/go")) {
+          const rawTarget = u.searchParams.get("url");
+          if (rawTarget) {
+            try {
+              const tu = new URL(rawTarget);
+              if ((tu.protocol === "http:" || tu.protocol === "https:") && tu.hostname) {
+                addOut(rawHref, tu.href);
+              }
+            } catch (_e) {}
           }
           continue;
         }
-        const host = u.hostname.toLowerCase();
-        if ((u.protocol === "http:" || u.protocol === "https:") && host !== "linkedin.com" && !host.endsWith(".linkedin.com")) {
+        if ((u.protocol === "http:" || u.protocol === "https:") && !isLI) {
           addOut(rawHref, u.href);
         }
       } catch (_e) {}
@@ -406,7 +412,10 @@ func (a *Adapter) DOMFallbackJS(src model.Source) string {
       addOut(a.href, a.href);
     }
     if (!bodyText && media.length === 0 && outbound.length === 0) continue;
-    seen.add(remoteID);
+    const contentSeed = bodyText.slice(0, 120) || (media[0] && media[0].source_url) || (outbound[0] && outbound[0].resolved_url) || "";
+    const dedupeKey = urn || hashText((authorHandle || authorName) + "|" + contentSeed);
+    if (!dedupeKey || seen.has(dedupeKey)) continue;
+    seen.add(dedupeKey);
     let publishedAt = "";
     const timeEl = el.querySelector('.update-components-actor__sub-description span[aria-hidden="true"], time');
     if (timeEl) {
@@ -426,7 +435,7 @@ func (a *Adapter) DOMFallbackJS(src model.Source) string {
     }
     const permalink = urn ? ("https://www.linkedin.com/feed/update/" + urn + "/") : (linkPerm || "https://www.linkedin.com/feed/");
     out.push({
-      remote_id: remoteID,
+      remote_id: urn,
       author_handle: authorHandle,
       author_name: authorName,
       author_url: authorURL,
@@ -488,8 +497,16 @@ func (a *Adapter) ParseDOMFallback(src model.Source, rawJSON []byte) ([]model.Ca
 			handle = extractSlugFromAuthorURL(it.AuthorURL)
 		}
 		authorName := firstNonEmpty(strings.TrimSpace(it.AuthorName), handle)
-		if urn == "" && (handle != "" || authorName != "" || strings.TrimSpace(it.BodyText) != "") {
-			urn = deterministicDOMID(firstNonEmpty(handle, authorName), it.BodyText)
+		outbound := normalizeDOMOutbound(it.OutboundURLs)
+		var firstMediaURL, firstOutURL string
+		if len(it.Media) > 0 {
+			firstMediaURL = strings.TrimSpace(it.Media[0].SourceURL)
+		}
+		if len(outbound) > 0 {
+			firstOutURL = firstNonEmpty(outbound[0].ResolvedURL, outbound[0].RawURL)
+		}
+		if urn == "" && (handle != "" || authorName != "" || strings.TrimSpace(it.BodyText) != "" || firstMediaURL != "" || firstOutURL != "") {
+			urn = deterministicDOMID(firstNonEmpty(handle, authorName), it.BodyText, firstMediaURL, firstOutURL)
 		}
 		if urn == "" {
 			continue
@@ -499,7 +516,7 @@ func (a *Adapter) ParseDOMFallback(src model.Source, rawJSON []byte) ([]model.Ca
 		}
 		seen[urn] = struct{}{}
 
-		permalink := strings.TrimSpace(it.Permalink)
+		permalink := validHTTPURL(it.Permalink)
 		if permalink == "" {
 			if strings.HasPrefix(urn, "urn:li:") {
 				permalink = fmt.Sprintf("https://www.linkedin.com/feed/update/%s/", urn)
@@ -508,14 +525,13 @@ func (a *Adapter) ParseDOMFallback(src model.Source, rawJSON []byte) ([]model.Ca
 			}
 		}
 		pubAt := parseFlexibleTime(it.PublishedAt, now)
-		outbound := normalizeDOMOutbound(it.OutboundURLs)
 
 		out = append(out, model.CapturedPost{
 			Platform:         model.PlatformLinkedIn,
 			RemoteID:         urn,
 			AuthorHandle:     handle,
 			AuthorName:       authorName,
-			AuthorURL:        strings.TrimSpace(it.AuthorURL),
+			AuthorURL:        cleanActorURL(it.AuthorURL),
 			RepostedByHandle: strings.TrimSpace(it.RepostedByHandle),
 			RepostedByName:   strings.TrimSpace(it.RepostedByName),
 			BodyText:         it.BodyText,
@@ -659,13 +675,31 @@ func parseNotificationCard(card map[string]any, urnMap map[string]map[string]any
 	}
 	decodedAction := unescapeLinkedInAction(actionTarget)
 
-	remoteID := firstNonEmpty(
+	entityURN := strings.TrimSpace(asString(card["entityUrn"]))
+	objectURN := strings.TrimSpace(asString(card["objectUrn"]))
+	targetURN := firstNonEmpty(
 		extractActivityURN(decodedAction),
-		extractActivityURN(asString(card["objectUrn"])),
-		extractActivityURN(asString(card["entityUrn"])),
-		asString(card["objectUrn"]),
-		asString(card["entityUrn"]),
+		extractActivityURN(objectURN),
+		extractActivityURN(entityURN),
 	)
+
+	var remoteID string
+	switch {
+	case entityURN != "":
+		if isBareActivityURN(entityURN) {
+			remoteID = "notif:" + entityURN
+		} else {
+			remoteID = entityURN
+		}
+	case objectURN != "":
+		if isBareActivityURN(objectURN) {
+			remoteID = "notif:" + objectURN
+		} else {
+			remoteID = objectURN
+		}
+	case targetURN != "":
+		remoteID = "notif:" + targetURN
+	}
 	if remoteID == "" {
 		return model.CapturedPost{}, false
 	}
@@ -681,21 +715,18 @@ func parseNotificationCard(card map[string]any, urnMap map[string]map[string]any
 	}
 	bodyText := strings.Join(bodyParts, "\n\n")
 
-	var authorName, authorHandle, authorURL, avatarURL string
+	var profileName, cleanedAccessibility, authorHandle, authorURL, avatarURL string
 	if hi := resolveField(card, "headerImage", urnMap); hi != nil {
 		navTarget := strings.TrimSpace(asString(hi["actionTarget"]))
 		if nav := asMap(hi["navigationContext"]); nav != nil && navTarget == "" {
 			navTarget = strings.TrimSpace(asString(nav["actionTarget"]))
 		}
 		if navTarget != "" {
-			if strings.HasPrefix(navTarget, "/") {
-				navTarget = "https://www.linkedin.com" + navTarget
-			}
 			authorURL = cleanActorURL(navTarget)
 			authorHandle = extractSlugFromAuthorURL(authorURL)
 		}
 		avatarURL = extractActorAvatar(hi)
-		authorName = strings.TrimSpace(asString(hi["accessibilityText"]))
+		cleanedAccessibility = cleanAccessibilityName(asString(hi["accessibilityText"]))
 
 		for _, attr := range asSlice(hi["attributes"]) {
 			am := asMap(attr)
@@ -719,8 +750,8 @@ func parseNotificationCard(card map[string]any, urnMap map[string]map[string]any
 					strings.TrimSpace(asString(prof["firstName"])+" "+asString(prof["lastName"])),
 					extractCardText(prof["name"]),
 				))
-				if pName != "" && authorName == "" {
-					authorName = pName
+				if pName != "" && profileName == "" {
+					profileName = pName
 				}
 				if pubID := strings.TrimSpace(asString(prof["publicIdentifier"])); pubID != "" && authorHandle == "" {
 					authorHandle = pubID
@@ -731,12 +762,12 @@ func parseNotificationCard(card map[string]any, urnMap map[string]map[string]any
 			}
 		}
 	}
-	authorName = firstNonEmpty(authorName, authorHandle, "LinkedIn")
+	authorName := firstNonEmpty(profileName, cleanedAccessibility, authorHandle, "LinkedIn")
 	if authorHandle == "" {
 		authorHandle = sanitizeHandle(authorName)
 	}
 
-	permalink := buildCardPermalink(decodedAction, remoteID)
+	permalink := buildCardPermalink(decodedAction, targetURN)
 
 	var pubAt time.Time
 	if ms := asInt64(card["publishedAt"]); ms > 0 {
@@ -849,28 +880,64 @@ func unescapeLinkedInAction(raw string) string {
 	return pathPart
 }
 
-func buildCardPermalink(actionTarget, remoteID string) string {
+func isBareActivityURN(s string) bool {
+	m := activityURNRe.FindString(s)
+	return m != "" && m == s
+}
+
+func cleanAccessibilityName(raw string) string {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return ""
+	}
+	low := strings.ToLower(s)
+	if strings.HasPrefix(low, "photo of ") {
+		s = strings.TrimSpace(s[len("photo of "):])
+		low = strings.ToLower(s)
+	}
+	if strings.HasPrefix(low, "view ") {
+		rest := strings.TrimSpace(s[len("view "):])
+		for _, suffix := range []string{"’s profile", "'s profile", "’ profile", "' profile"} {
+			if strings.HasSuffix(strings.ToLower(rest), suffix) {
+				rest = strings.TrimSpace(rest[:len(rest)-len(suffix)])
+				break
+			}
+		}
+		s = rest
+	}
+	return strings.TrimSpace(s)
+}
+
+func buildCardPermalink(actionTarget, targetURN string) string {
+	actionTarget = strings.TrimSpace(actionTarget)
 	if actionTarget != "" {
 		low := strings.ToLower(actionTarget)
-		if strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://") {
-			return actionTarget
+		switch {
+		case strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://"):
+			if u, err := url.Parse(actionTarget); err == nil && u.Host != "" {
+				return u.String()
+			}
+		case strings.HasPrefix(actionTarget, "/") && !strings.HasPrefix(actionTarget, "//"):
+			cand := "https://www.linkedin.com" + actionTarget
+			if u, err := url.Parse(cand); err == nil && u.Host == "www.linkedin.com" {
+				return u.String()
+			}
 		}
-		if strings.HasPrefix(actionTarget, "/") {
-			return "https://www.linkedin.com" + actionTarget
-		}
-		return "https://www.linkedin.com/" + actionTarget
 	}
-	if strings.HasPrefix(remoteID, "urn:li:") {
-		return fmt.Sprintf("https://www.linkedin.com/feed/update/%s/", remoteID)
+	if strings.HasPrefix(targetURN, "urn:li:") {
+		return fmt.Sprintf("https://www.linkedin.com/feed/update/%s/", targetURN)
 	}
 	return "https://www.linkedin.com/notifications/"
 }
 
-func deterministicDOMID(author, bodyText string) string {
+func deterministicDOMID(author, bodyText, mediaURL, outboundURL string) string {
 	snippet := strings.TrimSpace(bodyText)
 	if utf8.RuneCountInString(snippet) > 120 {
 		runes := []rune(snippet)
 		snippet = string(runes[:120])
+	}
+	if snippet == "" {
+		snippet = firstNonEmpty(strings.TrimSpace(mediaURL), strings.TrimSpace(outboundURL))
 	}
 	sum := sha256.Sum256([]byte(strings.TrimSpace(author) + "\x00" + snippet))
 	return "sdui-" + hex.EncodeToString(sum[:8])
@@ -889,10 +956,21 @@ func normalizeDOMOutbound(list []model.OutboundURL) []model.OutboundURL {
 		if cand == "" {
 			continue
 		}
-		if unwrapped := unwrapSafetyGo(cand); unwrapped != "" {
+		if unwrapped, isSafetyGo := unwrapSafetyGo(cand); isSafetyGo {
+			if unwrapped == "" {
+				continue
+			}
 			res = unwrapped
-		} else if res == "" {
-			res = raw
+		} else {
+			res = validHTTPURL(cand)
+			if res == "" {
+				continue
+			}
+		}
+		if rawValid := validHTTPURL(raw); rawValid != "" {
+			raw = rawValid
+		} else {
+			raw = res
 		}
 		if raw == "" {
 			raw = res
@@ -908,26 +986,50 @@ func normalizeDOMOutbound(list []model.OutboundURL) []model.OutboundURL {
 	return out
 }
 
-func unwrapSafetyGo(raw string) string {
+func unwrapSafetyGo(raw string) (string, bool) {
 	u, err := url.Parse(raw)
 	if err != nil {
-		return ""
+		return "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "" && scheme != "http" && scheme != "https" {
+		return "", false
 	}
 	if u.Host != "" && !isLinkedInHost(u.Hostname()) {
-		return ""
+		return "", false
 	}
 	if !strings.Contains(u.Path, "/safety/go") {
-		return ""
+		return "", false
 	}
 	target := strings.TrimSpace(u.Query().Get("url"))
 	if target == "" {
-		return ""
+		return "", true
 	}
 	tu, err := url.Parse(target)
-	if err != nil || (strings.ToLower(tu.Scheme) != "http" && strings.ToLower(tu.Scheme) != "https") {
+	if err != nil || tu.Host == "" {
+		return "", true
+	}
+	tScheme := strings.ToLower(tu.Scheme)
+	if tScheme != "http" && tScheme != "https" {
+		return "", true
+	}
+	return tu.String(), true
+}
+
+func validHTTPURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
 		return ""
 	}
-	return target
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return ""
+	}
+	return u.String()
 }
 
 func parseUpdate(u map[string]any, urnMap map[string]map[string]any, now time.Time, visited map[string]bool) (model.CapturedPost, bool) {
@@ -1399,9 +1501,17 @@ func parseRelativeTime(raw string, now time.Time) time.Time {
 }
 
 func cleanActorURL(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if strings.HasPrefix(raw, "/") && !strings.HasPrefix(raw, "//") {
+		raw = "https://www.linkedin.com" + raw
+	}
 	u, err := url.Parse(raw)
-	if err != nil {
-		return raw
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return ""
 	}
 	u.RawQuery = ""
 	u.Fragment = ""

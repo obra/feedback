@@ -501,6 +501,54 @@ func TestThreadsParseNotificationAndNDJSON(t *testing.T) {
 		t.Errorf("p2 mismatch: %+v", p2)
 	}
 
+	// Non-content notifications (like/follow/repost/impression/unknown without text) must NOT emit posts or ufi_media orphans.
+	nonContentNotifs := []byte(`{
+		"data": {
+			"notifications": {
+				"edges": [
+					{"node": {"__typename": "XDTTextAppNotification", "notif_name": "text_post_app_like", "title": {"text": "bob liked your post"}, "ufi_media": {"pk": "901", "code": "L1", "taken_at": 1796788000, "user": {"username": "me"}}}},
+					{"node": {"__typename": "XDTTextAppNotification", "notif_name": "text_post_app_repost", "title": {"text": "bob reposted"}, "ufi_media": {"pk": "902", "code": "R1", "taken_at": 1796788000, "user": {"username": "me"}}}},
+					{"node": {"__typename": "XDTTextAppNotification", "notif_name": "impressions", "title": {"text": "100 views"}, "ufi_media": {"pk": "903", "code": "I1", "taken_at": 1796788000, "user": {"username": "me"}}}},
+					{"node": {"__typename": "XDTTextAppNotification", "notif_name": "other_notif", "title": {"text": "generic ping"}, "ufi_media": {"pk": "904", "code": "O1", "taken_at": 1796788000, "user": {"username": "me"}}}},
+					{
+						"node": {
+							"__typename": "XDTTextAppNotification",
+							"notif_name": "text_post_app_quote",
+							"title": {"text": "dan quoted your thread"},
+							"sender_users": {"edges": [{"node": {"username": "dan", "full_name": "Dan"}}]},
+							"destination": "/@dan/post/Q1",
+							"ufi_media": {"pk": "905", "code": "Q1", "taken_at": 1796788200, "user": {"username": "dan"}, "caption": {"text": "Real quote caption text"}}
+						}
+					},
+					{
+						"node": {
+							"__typename": "XDTTextAppNotification",
+							"pk": "notif-nil-ufi",
+							"notif_name": "text_post_app_mention",
+							"body": {"text": "Alice mentioned you in Bob's thread"},
+							"sender_users": {"edges": [{"node": {"username": "alice", "full_name": "Alice"}}]},
+							"destination": "/@bob/post/DestSlug1",
+							"timestamp": 1796788300
+						}
+					}
+				]
+			}
+		}
+	}`)
+	ncRes, err := a.ParseSSRBlob(srcMentions, nonContentNotifs)
+	if err != nil {
+		t.Fatalf("ParseSSRBlob(nonContentNotifs) error: %v", err)
+	}
+	if len(ncRes.Posts) != 2 {
+		t.Fatalf("len(ncRes.Posts) = %d, want 2 (only quote + nil-ufi mention): %+v", len(ncRes.Posts), ncRes.Posts)
+	}
+	if ncRes.Posts[0].RemoteID != "905" || ncRes.Posts[0].BodyText != "Real quote caption text" {
+		t.Errorf("quote caption priority failed: %+v", ncRes.Posts[0])
+	}
+	if ncRes.Posts[1].Permalink != "https://www.threads.com/@bob/post/DestSlug1" {
+		t.Errorf("nil-ufi permalink = %q, want https://www.threads.com/@bob/post/DestSlug1", ncRes.Posts[1].Permalink)
+	}
+
 	// XSSI prefix + NDJSON stream from /api/graphql text/javascript response.
 	ndjson := []byte("for (;;);\n" +
 		`{"thread_items":[{"post":{"pk":"801","code":"ND1","taken_at":1765225000,"user":{"username":"u1"},"caption":{"text":"Line 1 with for (;;); inside text"}}}]}` + "\n" +
@@ -514,5 +562,21 @@ func TestThreadsParseNotificationAndNDJSON(t *testing.T) {
 	}
 	if ndRes.Posts[0].BodyText != "Line 1 with for (;;); inside text" {
 		t.Errorf("NDJSON text mangled: %q", ndRes.Posts[0].BodyText)
+	}
+
+	// Truncated trailing NDJSON chunk (e.g. 4 MiB CDP cap) preserves valid earlier lines.
+	truncNDJSON := []byte("for (;;);\n" +
+		`{"thread_items":[{"post":{"pk":"811","code":"T1","taken_at":1765225000,"user":{"username":"u1"},"caption":{"text":"Valid 1"}}}]}` + "\n" +
+		`{"thread_items":[{"post":{"pk":"812","code":"T2","taken_at":1765225060,"user":{"username":"u2"},"caption":{"text":"Valid 2"}}}]}` + "\n" +
+		`{"thread_items":[{"post":{"pk":"813","caption":{"text":"trunc`)
+	truncRes, err := a.ParseResponse(srcMentions, "https://www.threads.com/api/graphql", truncNDJSON)
+	if err != nil {
+		t.Fatalf("ParseResponse(truncated NDJSON) unexpected error: %v", err)
+	}
+	if len(truncRes.Posts) != 2 || truncRes.Posts[0].RemoteID != "811" || truncRes.Posts[1].RemoteID != "812" {
+		t.Fatalf("truncated NDJSON Posts = %+v, want [811, 812]", truncRes.Posts)
+	}
+	if _, err := a.ParseResponse(srcMentions, "https://www.threads.com/api/graphql", []byte(`{"broken":`)); err == nil {
+		t.Fatalf("expected error when zero valid JSON documents decode")
 	}
 }
