@@ -163,10 +163,12 @@ func (s *Server) registerRoutes() {
 	}
 
 	s.mux.Handle("GET /{$}", protect(s.handleDashboardPage))
+	s.mux.Handle("GET /previews", protect(s.handlePreviewsPage))
 	s.mux.Handle("GET /browser", protect(s.handleBrowserPage))
 	s.mux.Handle("GET /debug", protect(s.handleDebugPage))
 
 	s.mux.Handle("GET /api/status", protect(s.handleStatusAPI))
+	s.mux.Handle("GET /api/preview", protect(s.handlePreviewAPI))
 	s.mux.Handle("PATCH /api/platforms/{platform}", protectMutate(s.handlePatchPlatform))
 	s.mux.Handle("GET /api/sources", protect(s.handleListSources))
 	s.mux.Handle("POST /api/sources", protectMutate(s.handleCreateSource))
@@ -436,6 +438,119 @@ func (s *Server) handleDebugPage(w http.ResponseWriter, r *http.Request) {
 		Version: version.Version,
 		Commit:  version.Commit,
 	})
+}
+
+func (s *Server) handlePreviewsPage(w http.ResponseWriter, r *http.Request) {
+	s.templates.Render(w, http.StatusOK, "previews.html", ui.PageData{Title: "Feedback Previews", Page: "previews", Version: version.Version, Commit: version.Commit})
+}
+func (s *Server) handlePreviewAPI(w http.ResponseWriter, r *http.Request) {
+	payload, status, err := s.buildPreview(r)
+	if err != nil {
+		writeJSONError(w, status, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, payload)
+}
+func (s *Server) buildPreview(r *http.Request) (any, int, error) {
+	ctx, q := r.Context(), r.URL.Query()
+	scope, limit := strings.ToLower(strings.TrimSpace(q.Get("scope"))), 25
+	if raw := strings.TrimSpace(q.Get("limit")); raw != "" {
+		if v, err := strconv.Atoi(raw); err != nil || v < 1 || v > 100 {
+			return nil, http.StatusBadRequest, errors.New("limit must be between 1 and 100")
+		} else {
+			limit = v
+		}
+	}
+	var token string
+	if s.auth != nil {
+		var err error
+		if token, err = s.auth.FeedToken(ctx); err != nil {
+			return nil, http.StatusInternalServerError, errors.New("failed to load feed token")
+		}
+	}
+	baseURL, atomURL, jsonURL := resolveBaseURL(r, s.cfg), "", ""
+	var posts []model.Post
+	var events []model.SystemEvent
+	var title, subtitle, feedID, feedPrefix string
+	var err error
+	switch scope {
+	case "status":
+		if events, err = s.store.ListSystemEvents(ctx, limit); err != nil {
+			return nil, http.StatusInternalServerError, errors.New("failed to list system events")
+		}
+		for i := range events {
+			events[i].ActionURL = feeds.ResolveActionURL(baseURL, events[i].ActionURL)
+		}
+		if events == nil {
+			events = []model.SystemEvent{}
+		}
+		title, subtitle, feedID, feedPrefix = "Feedback Status", "Capture health and login alerts", "urn:feedback:status", "/status"
+	case "source":
+		id, err := parsePositiveID(q.Get("source_id"))
+		if err != nil {
+			return nil, http.StatusBadRequest, errors.New("invalid source_id")
+		}
+		src, err := s.store.GetSource(ctx, id)
+		if errors.Is(err, db.ErrNotFound) {
+			return nil, http.StatusNotFound, errors.New("source not found")
+		}
+		if err != nil {
+			return nil, http.StatusInternalServerError, errors.New("failed to load source")
+		}
+		if posts, err = s.store.ListPostsBySource(ctx, src.ID, limit); err != nil {
+			return nil, http.StatusInternalServerError, errors.New("failed to list posts")
+		}
+		if title = src.Title; title == "" {
+			title = platformDisplayName(src.Platform) + " / " + src.Slug
+		}
+		feedID, feedPrefix = "urn:feedback:source:"+src.Platform+":"+src.Slug, "/"+url.PathEscape(src.Platform)+"/"+url.PathEscape(src.Slug)
+	case "platform":
+		plat := strings.ToLower(strings.TrimSpace(q.Get("platform")))
+		if plat != model.PlatformX && plat != model.PlatformThreads && plat != model.PlatformLinkedIn {
+			return nil, http.StatusBadRequest, errors.New("invalid platform")
+		}
+		if posts, err = s.store.ListPostsByPlatform(ctx, plat, limit); err != nil {
+			return nil, http.StatusInternalServerError, errors.New("failed to list posts")
+		}
+		label := platformDisplayName(plat)
+		title, subtitle, feedID, feedPrefix = "Feedback: "+label, "All "+label+" sources", "urn:feedback:platform:"+plat, "/"+url.PathEscape(plat)+"/all"
+	case "all":
+		if posts, err = s.store.ListAllPosts(ctx, limit); err != nil {
+			return nil, http.StatusInternalServerError, errors.New("failed to list posts")
+		}
+		title, subtitle, feedID, feedPrefix = "Feedback", "All captured social feeds", "urn:feedback:all", "/all"
+	default:
+		return nil, http.StatusBadRequest, errors.New("invalid preview scope")
+	}
+	if token != "" {
+		atomURL, jsonURL = baseURL+"/feeds/"+url.PathEscape(token)+feedPrefix+".atom", baseURL+"/feeds/"+url.PathEscape(token)+feedPrefix+".json"
+	}
+	aOpts := feeds.FeedOptions{BaseURL: baseURL, FeedToken: token, FeedURL: atomURL, Title: title, Subtitle: subtitle, FeedID: feedID}
+	jOpts := aOpts
+	jOpts.FeedURL = jsonURL
+	res := map[string]any{"title": title, "subtitle": subtitle, "scope": scope, "atom_url": atomURL, "json_url": jsonURL}
+	var atomRaw, jsonRaw []byte
+	var err1, err2 error
+	if scope == "status" {
+		atomRaw, _, _, err1 = feeds.RenderStatusAtom(aOpts, events)
+		jsonRaw, _, _, err2 = feeds.RenderStatusJSON(jOpts, events)
+		res["total_items"], res["events"] = len(events), events
+	} else {
+		now := time.Now().UTC()
+		entries := enrich.BuildFeedEntries(posts, now, 0)
+		if len(entries) > limit {
+			entries = entries[:limit]
+		}
+		atomRaw, _, _, err1 = feeds.RenderAtom(aOpts, entries)
+		jsonRaw, _, _, err2 = feeds.RenderJSONFeed(jOpts, entries)
+		pe := feeds.BuildPreviewEntries(token, entries, now, time.Duration(s.cfg.ThreadSettleSec)*time.Second)
+		res["total_items"], res["entries"] = len(pe), pe
+	}
+	if err1 != nil || err2 != nil {
+		return nil, http.StatusInternalServerError, errors.New("render feed error")
+	}
+	res["atom_xml"], res["json_feed"] = string(atomRaw), string(jsonRaw)
+	return res, http.StatusOK, nil
 }
 
 func (s *Server) handleStatusAPI(w http.ResponseWriter, r *http.Request) {

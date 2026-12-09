@@ -596,3 +596,33 @@ pre.code-block {
   white-space: pre-wrap;
   word-break: break-word;
 }
+
+/* Previews */
+.preview-layout { display: grid; grid-template-columns: 270px minmax(0, 1fr); gap: 16px; align-items: start; }
+@media (max-width: 860px) { .preview-layout { grid-template-columns: 1fr; } }
+.preview-rail, .preview-pane { overflow: hidden; }
+.preview-rail-head, .tab-bar { padding: 10px 14px; border-bottom: 1px solid var(--line); background: var(--surface-subtle); font-weight: 650; font-size: 14px; display: flex; gap: 4px; }
+.preview-feed-list { padding: 8px; display: flex; flex-direction: column; gap: 4px; }
+.preview-group { padding: 8px 8px 2px; font-size: 11.5px; font-weight: 650; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+.feed-nav-btn, .tab-btn { border: 1px solid transparent; border-radius: 5px; background: transparent; cursor: pointer; font-size: 13.5px; color: var(--muted); }
+.feed-nav-btn { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 10px; text-align: left; color: var(--ink); }
+.tab-btn { padding: 5px 11px; font-size: 13px; font-weight: 550; }
+.feed-nav-btn:hover, .tab-btn:hover { background: var(--surface-subtle); color: var(--ink); }
+.feed-nav-btn.active, .tab-btn.active { background: var(--surface); border-color: var(--line); color: var(--ink); font-weight: 600; }
+.feed-nav-btn.active { background: var(--surface-subtle); }
+.feed-nav-main { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.feed-nav-meta, .preview-footer { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; flex-shrink: 0; font-size: 12.5px; color: var(--muted); }
+.preview-head, .preview-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px 12px; flex-wrap: wrap; }
+.preview-head { padding: 14px 18px; border-bottom: 1px solid var(--line); align-items: flex-start; }
+.preview-title { margin: 0 0 2px; font-size: 18px; font-weight: 700; }
+.preview-pane .code-block { margin: 14px; max-height: 70vh; }
+.preview-card { padding: 16px 18px; border-bottom: 1px solid var(--line); display: flex; flex-direction: column; gap: 8px; }
+.preview-card:last-child { border-bottom: none; }
+.preview-author { font-weight: 650; color: var(--ink); }
+.preview-badges, .preview-media { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; }
+.preview-part-label { font-size: 12px; font-weight: 600; color: var(--muted); margin-top: 4px; }
+.preview-text { margin: 0; white-space: pre-wrap; word-break: break-word; }
+.preview-links, .preview-quote, .preview-empty { display: flex; flex-direction: column; gap: 6px; font-size: 13.5px; }
+.preview-media img { max-width: 100%; max-height: 280px; border-radius: 5px; border: 1px solid var(--line); object-fit: cover; background: var(--surface-subtle); }
+.preview-quote { padding: 10px 12px; border-left: 3px solid var(--line); border-radius: 0 5px 5px 0; background: var(--surface-subtle); }
+.preview-empty { padding: 28px 18px; align-items: flex-start; gap: 10px; }

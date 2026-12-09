@@ -1207,3 +1207,112 @@ func mimeFromExt(ext string) string {
 		return "application/octet-stream"
 	}
 }
+
+type PreviewMedia struct {
+	URL     string `json:"url"`
+	Kind    string `json:"kind"`
+	AltText string `json:"alt_text,omitempty"`
+}
+type PreviewQuotedPost struct {
+	AuthorHandle string              `json:"author_handle,omitempty"`
+	AuthorName   string              `json:"author_name,omitempty"`
+	AuthorURL    string              `json:"author_url,omitempty"`
+	BodyText     string              `json:"body_text,omitempty"`
+	Permalink    string              `json:"permalink,omitempty"`
+	OutboundURLs []model.OutboundURL `json:"outbound_urls,omitempty"`
+	Media        []PreviewMedia      `json:"media,omitempty"`
+}
+type PreviewEntry struct {
+	ID            string              `json:"id"`
+	Title         string              `json:"title"`
+	AuthorName    string              `json:"author_name"`
+	AuthorHandle  string              `json:"author_handle"`
+	AuthorURL     string              `json:"author_url,omitempty"`
+	Permalink     string              `json:"permalink,omitempty"`
+	Platform      string              `json:"platform"`
+	PublishedAt   time.Time           `json:"published_at"`
+	UpdatedAt     time.Time           `json:"updated_at"`
+	IsThread      bool                `json:"is_thread"`
+	PartCount     int                 `json:"part_count"`
+	RepostedBy    string              `json:"reposted_by,omitempty"`
+	ReplyToHandle string              `json:"reply_to_handle,omitempty"`
+	BodyParts     []string            `json:"body_parts"`
+	OutboundURLs  []model.OutboundURL `json:"outbound_urls"`
+	Media         []PreviewMedia      `json:"media"`
+	QuotedPost    *PreviewQuotedPost  `json:"quoted_post,omitempty"`
+	Metrics       model.PostMetrics   `json:"metrics"`
+	Settling      bool                `json:"settling"`
+}
+
+func ResolveActionURL(baseURL, actionURL string) string { return resolveActionURL(baseURL, actionURL) }
+func BuildPreviewEntries(token string, entries []enrich.FeedEntry, now time.Time, settle time.Duration) []PreviewEntry {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	out := make([]PreviewEntry, 0, len(entries))
+	for _, entry := range entries {
+		parts, upd, pub := effectiveParts(entry), entryUpdatedTime(entry, now), entry.Root.PublishedAt
+		if pub.IsZero() {
+			pub = upd
+		}
+		bodyParts, outbound, mediaList, seen := make([]string, 0, len(parts)), []model.OutboundURL{}, []PreviewMedia{}, map[string]bool{}
+		var qp *model.QuotedPost
+		for _, p := range parts {
+			bodyParts = append(bodyParts, p.BodyText)
+			outbound = append(outbound, sanitizeOutbound(p.OutboundURLs, seen)...)
+			mediaList = append(mediaList, previewMedia(token, p.Media, seen)...)
+			if qp == nil && p.QuotedPost != nil {
+				qp = p.QuotedPost
+			}
+		}
+		var pq *PreviewQuotedPost
+		if qp != nil {
+			qs := map[string]bool{}
+			pq = &PreviewQuotedPost{AuthorHandle: qp.AuthorHandle, AuthorName: qp.AuthorName, AuthorURL: safeHTTPURL(qp.AuthorURL), BodyText: qp.BodyText, Permalink: safeHTTPURL(qp.Permalink), OutboundURLs: sanitizeOutbound(qp.OutboundURLs, qs), Media: previewMedia(token, qp.Media, qs)}
+		}
+		reBy := ""
+		if rn, rh := strings.TrimSpace(entry.Root.RepostedByName), strings.TrimPrefix(strings.TrimSpace(entry.Root.RepostedByHandle), "@"); rn != "" || rh != "" {
+			reBy = formatAuthorDisplay(rn, rh)
+		}
+		age := now.Sub(entry.Root.PublishedAt)
+		out = append(out, PreviewEntry{
+			ID: entryURN(entry.Root), Title: formatEntryTitle(entry),
+			AuthorName: entry.Root.AuthorName, AuthorHandle: entry.Root.AuthorHandle,
+			AuthorURL: safeHTTPURL(entry.Root.AuthorURL), Permalink: safeHTTPURL(entry.Root.Permalink),
+			Platform: entry.Root.Platform, PublishedAt: pub.UTC(), UpdatedAt: upd.UTC(),
+			IsThread: entry.IsThread, PartCount: len(parts), RepostedBy: reBy,
+			ReplyToHandle: strings.TrimPrefix(strings.TrimSpace(entry.Root.InReplyToAuthor), "@"),
+			BodyParts:     bodyParts, OutboundURLs: outbound, Media: mediaList, QuotedPost: pq, Metrics: entry.Root.Metrics,
+			Settling: settle > 0 && len(parts) == 1 && !entry.Root.PublishedAt.IsZero() && age >= 0 && age < settle,
+		})
+	}
+	return out
+}
+func sanitizeOutbound(links []model.OutboundURL, seen map[string]bool) []model.OutboundURL {
+	out := []model.OutboundURL{}
+	for _, u := range links {
+		if cr, cs := safeHTTPURL(u.RawURL), safeHTTPURL(u.ResolvedURL); cs != "" || cr != "" {
+			t := cs
+			if t == "" {
+				t = cr
+			}
+			if !seen["u:"+t] {
+				seen["u:"+t] = true
+				out = append(out, model.OutboundURL{RawURL: cr, ResolvedURL: cs, DisplayURL: u.DisplayURL, Title: u.Title, Description: u.Description})
+			}
+		}
+	}
+	return out
+}
+func previewMedia(token string, list []model.MediaRef, seen map[string]bool) []PreviewMedia {
+	out := []PreviewMedia{}
+	for _, m := range list {
+		if token != "" && isHexSHA256(m.LocalSHA256) && isAllowedExt(m.LocalExt) {
+			if u := fmt.Sprintf("/media/%s/%s.%s", url.PathEscape(token), m.LocalSHA256, m.LocalExt); !seen["m:"+u] {
+				seen["m:"+u] = true
+				out = append(out, PreviewMedia{URL: u, Kind: m.Kind, AltText: m.AltText})
+			}
+		}
+	}
+	return out
+}

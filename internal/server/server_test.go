@@ -1389,3 +1389,478 @@ func itoa64(v int64) string {
 	b, _ := json.Marshal(v)
 	return string(b)
 }
+
+func TestPreviewsPageAuthLinksAndZeroEmdashes(t *testing.T) {
+	env := newTestEnv(t)
+
+	// Unauthenticated before setup redirects to /setup.
+	recBefore := doJSONReq(t, env.handler, http.MethodGet, "http://localhost:8090/previews", nil, nil)
+	if recBefore.Code != http.StatusSeeOther || recBefore.Header().Get("Location") != "/setup" {
+		t.Fatalf("unauth /previews before setup = (%d, %q), want (303, /setup)", recBefore.Code, recBefore.Header().Get("Location"))
+	}
+
+	cookie := setupAndLogin(t, env)
+
+	// Unauthenticated after setup redirects to /login.
+	recUnauth := doJSONReq(t, env.handler, http.MethodGet, "http://localhost:8090/previews", nil, nil)
+	if recUnauth.Code != http.StatusSeeOther || recUnauth.Header().Get("Location") != "/login" {
+		t.Fatalf("unauth /previews after setup = (%d, %q), want (303, /login)", recUnauth.Code, recUnauth.Header().Get("Location"))
+	}
+
+	// Authenticated /previews renders HTML with expected controls and zero emdashes.
+	recPrev := doJSONReq(t, env.handler, http.MethodGet, "http://localhost:8090/previews", nil, cookie)
+	if recPrev.Code != http.StatusOK {
+		t.Fatalf("GET /previews = %d, want 200 (body=%s)", recPrev.Code, recPrev.Body.String())
+	}
+	if got := recPrev.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("GET /previews Cache-Control = %q, want no-store", got)
+	}
+	prevBody := recPrev.Body.String()
+	for _, want := range []string{`href="/previews"`, `id="preview-feed-list"`, `Rendered`, `Atom XML`, `JSON Feed`} {
+		if !strings.Contains(prevBody, want) {
+			t.Errorf("GET /previews missing %q", want)
+		}
+	}
+	if strings.Contains(prevBody, "—") {
+		t.Fatalf("GET /previews contains forbidden emdash")
+	}
+
+	// Dashboard contains topnav and subscribe-strip preview links.
+	recDash := doJSONReq(t, env.handler, http.MethodGet, "http://localhost:8090/", nil, cookie)
+	if recDash.Code != http.StatusOK {
+		t.Fatalf("GET / = %d", recDash.Code)
+	}
+	dashBody := recDash.Body.String()
+	for _, want := range []string{`href="/previews"`, `/previews?scope=all`, `/previews?scope=status`} {
+		if !strings.Contains(dashBody, want) {
+			t.Errorf("GET / missing preview link %q", want)
+		}
+	}
+
+	// Embedded app.js includes platform/source preview links and zero emdashes.
+	recJS := doJSONReq(t, env.handler, http.MethodGet, "http://localhost:8090/static/app.js", nil, cookie)
+	if recJS.Code != http.StatusOK {
+		t.Fatalf("GET /static/app.js = %d", recJS.Code)
+	}
+	jsBody := recJS.Body.String()
+	for _, want := range []string{`/previews?scope=platform&platform=`, `/previews?scope=source&source_id=`} {
+		if !strings.Contains(jsBody, want) {
+			t.Errorf("app.js missing %q", want)
+		}
+	}
+	if strings.Contains(jsBody, "—") {
+		t.Fatalf("app.js contains forbidden emdash")
+	}
+
+	recCSS := doJSONReq(t, env.handler, http.MethodGet, "http://localhost:8090/static/app.css", nil, cookie)
+	if recCSS.Code != http.StatusOK || strings.Contains(recCSS.Body.String(), "—") {
+		t.Fatalf("app.css check failed: code=%d", recCSS.Code)
+	}
+}
+
+func TestPreviewAPIAuthValidationAndScopes(t *testing.T) {
+	env := newTestEnv(t, func(c *config.Config) {
+		c.PublicURL = "https://magic-kingdom.trout-rigel.ts.net:8444"
+		c.ThreadSettleSec = 300
+	})
+	cookie := setupAndLogin(t, env)
+	ctx := context.Background()
+
+	// Unauthenticated API request returns 401.
+	recUnauth := doJSONReq(t, env.handler, http.MethodGet, "http://localhost:8090/api/preview?scope=all", nil, nil)
+	if recUnauth.Code != http.StatusUnauthorized {
+		t.Fatalf("unauth GET /api/preview = %d, want 401", recUnauth.Code)
+	}
+
+	// Strict query validation -> 400 / 404.
+	badCases := []struct {
+		query    string
+		wantCode int
+	}{
+		{"", http.StatusBadRequest},
+		{"?scope=bogus", http.StatusBadRequest},
+		{"?scope=platform", http.StatusBadRequest},
+		{"?scope=platform&platform=mastodon", http.StatusBadRequest},
+		{"?scope=source", http.StatusBadRequest},
+		{"?scope=source&source_id=abc", http.StatusBadRequest},
+		{"?scope=source&source_id=0", http.StatusBadRequest},
+		{"?scope=source&source_id=999999", http.StatusNotFound},
+		{"?scope=all&limit=0", http.StatusBadRequest},
+		{"?scope=all&limit=101", http.StatusBadRequest},
+		{"?scope=all&limit=abc", http.StatusBadRequest},
+	}
+	for _, tc := range badCases {
+		rec := doJSONReq(t, env.handler, http.MethodGet, "http://localhost:8090/api/preview"+tc.query, nil, cookie)
+		if rec.Code != tc.wantCode {
+			t.Fatalf("GET /api/preview%s = %d, want %d (body=%s)", tc.query, rec.Code, tc.wantCode, rec.Body.String())
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("GET /api/preview%s Cache-Control = %q, want no-store", tc.query, got)
+		}
+	}
+
+	// Seed local cached PNG media.
+	pngBytes := makeSamplePNG(t)
+	assetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(pngBytes)
+	}))
+	defer assetSrv.Close()
+	cache := media.NewCache(env.store, env.cfg.MediaDir, 10<<20, assetSrv.Client())
+	asset, err := cache.FetchAndStore(ctx, assetSrv.URL+"/chart.png", "")
+	if err != nil {
+		t.Fatalf("FetchAndStore: %v", err)
+	}
+
+	srcX, err := env.store.GetSourceBySlug(ctx, "x", "following")
+	if err != nil {
+		t.Fatalf("GetSourceBySlug x/following: %v", err)
+	}
+	srcThreads, err := env.store.GetSourceBySlug(ctx, "threads", "following")
+	if err != nil {
+		t.Fatalf("GetSourceBySlug threads/following: %v", err)
+	}
+	srcLI, err := env.store.GetSourceBySlug(ctx, "linkedin", "following")
+	if err != nil {
+		t.Fatalf("GetSourceBySlug linkedin/following: %v", err)
+	}
+	srcDisabled, err := env.store.CreateSource(ctx, model.Source{
+		Platform:       "x",
+		Kind:           "search",
+		Title:          "Paused X Search",
+		Slug:           "paused-x-search",
+		Target:         "golang",
+		Enabled:        false,
+		IntervalMinSec: 900,
+		IntervalMaxSec: 1800,
+	})
+	if err != nil {
+		t.Fatalf("CreateSource disabled: %v", err)
+	}
+
+	now := time.Now().UTC()
+	tThread := now.Add(-1 * time.Hour)
+	tThreads := now.Add(-2 * time.Hour)
+	tFresh := now.Add(-30 * time.Second)
+	tHidden := now.Add(-5 * time.Minute)
+
+	linkPost := func(srcID int64, p model.Post) {
+		saved, err := env.store.UpsertPost(ctx, p)
+		if err != nil {
+			t.Fatalf("UpsertPost %s: %v", p.RemoteID, err)
+		}
+		if err := env.store.LinkSourcePost(ctx, srcID, saved.ID, p.PublishedAt); err != nil {
+			t.Fatalf("LinkSourcePost %s: %v", p.RemoteID, err)
+		}
+	}
+
+	// 2-part self-thread with cached media, outbound links (including unsafe URLs), and quoted post.
+	linkPost(srcX.ID, model.Post{
+		Platform:       "x",
+		RemoteID:       "t1",
+		ConversationID: "t1",
+		AuthorHandle:   "alice",
+		AuthorName:     "Alice",
+		AuthorURL:      "javascript:alert(1)",
+		BodyText:       "Thread part one",
+		Permalink:      "https://x.com/alice/status/t1",
+		PublishedAt:    tThread,
+		OutboundURLs: []model.OutboundURL{
+			{RawURL: "https://t.co/ok", ResolvedURL: "https://example.com/article", DisplayURL: "example.com/article", Title: "Deep Article"},
+			{RawURL: "javascript:evil()", ResolvedURL: "data:text/html,xss", Title: "Bad Link"},
+		},
+		Media: []model.MediaRef{
+			{
+				Kind:        "image",
+				SourceURL:   asset.SourceURL,
+				AltText:     "Chart",
+				LocalSHA256: asset.SHA256,
+				LocalExt:    asset.Ext,
+				MIMEType:    asset.MIMEType,
+				ByteSize:    asset.ByteSize,
+			},
+		},
+		QuotedPost: &model.QuotedPost{
+			RemoteID:     "q1",
+			AuthorHandle: "bob",
+			AuthorName:   "Bob",
+			AuthorURL:    "javascript:alert(2)",
+			BodyText:     "Quoted insight",
+			Permalink:    "https://x.com/bob/status/q1",
+			OutboundURLs: []model.OutboundURL{
+				{ResolvedURL: "https://quoted.example/doc", Title: "Doc"},
+				{RawURL: "javascript:q()", Title: "Bad Quoted"},
+			},
+			Media: []model.MediaRef{
+				{
+					Kind:        "image",
+					SourceURL:   asset.SourceURL,
+					AltText:     "Quoted Img",
+					LocalSHA256: asset.SHA256,
+					LocalExt:    asset.Ext,
+					MIMEType:    asset.MIMEType,
+					ByteSize:    asset.ByteSize,
+				},
+			},
+		},
+		Metrics: model.PostMetrics{Likes: 15, Reposts: 4, Replies: 2},
+	})
+	linkPost(srcX.ID, model.Post{
+		Platform:        "x",
+		RemoteID:        "t2",
+		ConversationID:  "t1",
+		InReplyToID:     "t1",
+		InReplyToAuthor: "alice",
+		AuthorHandle:    "alice",
+		AuthorName:      "Alice",
+		AuthorURL:       "https://x.com/alice",
+		BodyText:        "Thread part two",
+		Permalink:       "https://x.com/alice/status/t2",
+		PublishedAt:     tThread.Add(time.Minute),
+	})
+
+	// Brand-new single post inside 300s settle window (must appear with settling=true).
+	linkPost(srcX.ID, model.Post{
+		Platform:         "x",
+		RemoteID:         "fresh1",
+		AuthorHandle:     "carol",
+		AuthorName:       "Carol",
+		AuthorURL:        "https://x.com/carol",
+		RepostedByHandle: "dave",
+		RepostedByName:   "Dave",
+		InReplyToAuthor:  "erin",
+		IsReply:          true,
+		BodyText:         "Fresh settling post",
+		Permalink:        "https://x.com/carol/status/fresh1",
+		PublishedAt:      tFresh,
+	})
+
+	// Threads post (enabled).
+	linkPost(srcThreads.ID, model.Post{
+		Platform:     "threads",
+		RemoteID:     "th1",
+		AuthorHandle: "maya",
+		AuthorName:   "Maya",
+		BodyText:     "Threads hello",
+		Permalink:    "https://www.threads.com/@maya/post/th1",
+		PublishedAt:  tThreads,
+	})
+
+	// Posts from disabled source & disabled platform (excluded from all/platform).
+	linkPost(srcDisabled.ID, model.Post{
+		Platform:     "x",
+		RemoteID:     "dis1",
+		AuthorHandle: "off",
+		BodyText:     "HIDDEN_DISABLED_SOURCE_POST",
+		Permalink:    "https://x.com/off/status/dis1",
+		PublishedAt:  tHidden,
+	})
+	linkPost(srcLI.ID, model.Post{
+		Platform:     "linkedin",
+		RemoteID:     "li1",
+		AuthorHandle: "li",
+		BodyText:     "HIDDEN_DISABLED_PLATFORM_POST",
+		Permalink:    "https://www.linkedin.com/feed/update/li1",
+		PublishedAt:  tHidden,
+	})
+
+	// System events for status scope (including unsafe ActionURL).
+	_, _ = env.store.RecordSystemEvent(ctx, model.SystemEvent{
+		Level:     "warn",
+		Platform:  "threads",
+		Kind:      model.StatusNeedsLogin,
+		Title:     "Login needed",
+		Message:   "Sign in to Threads",
+		ActionURL: "/browser",
+	})
+	_, _ = env.store.RecordSystemEvent(ctx, model.SystemEvent{
+		Level:     "info",
+		Platform:  "x",
+		Kind:      "test",
+		Title:     "Bad URL event",
+		Message:   "Verify sanitization",
+		ActionURL: "javascript:alert(9)",
+	})
+
+	tok, err := env.authMgr.FeedToken(ctx)
+	if err != nil {
+		t.Fatalf("FeedToken: %v", err)
+	}
+
+	type previewPayload struct {
+		Title      string `json:"title"`
+		Subtitle   string `json:"subtitle"`
+		Scope      string `json:"scope"`
+		AtomURL    string `json:"atom_url"`
+		JSONURL    string `json:"json_url"`
+		TotalItems int    `json:"total_items"`
+		AtomXML    string `json:"atom_xml"`
+		JSONFeed   string `json:"json_feed"`
+		Entries    []struct {
+			ID            string              `json:"id"`
+			Title         string              `json:"title"`
+			AuthorName    string              `json:"author_name"`
+			AuthorHandle  string              `json:"author_handle"`
+			AuthorURL     string              `json:"author_url"`
+			Permalink     string              `json:"permalink"`
+			Platform      string              `json:"platform"`
+			PublishedAt   time.Time           `json:"published_at"`
+			UpdatedAt     time.Time           `json:"updated_at"`
+			IsThread      bool                `json:"is_thread"`
+			PartCount     int                 `json:"part_count"`
+			RepostedBy    string              `json:"reposted_by"`
+			ReplyToHandle string              `json:"reply_to_handle"`
+			BodyParts     []string            `json:"body_parts"`
+			OutboundURLs  []model.OutboundURL `json:"outbound_urls"`
+			Media         []struct {
+				URL     string `json:"url"`
+				Kind    string `json:"kind"`
+				AltText string `json:"alt_text"`
+			} `json:"media"`
+			QuotedPost *struct {
+				AuthorName   string              `json:"author_name"`
+				AuthorHandle string              `json:"author_handle"`
+				AuthorURL    string              `json:"author_url"`
+				BodyText     string              `json:"body_text"`
+				Permalink    string              `json:"permalink"`
+				OutboundURLs []model.OutboundURL `json:"outbound_urls"`
+				Media        []struct {
+					URL     string `json:"url"`
+					Kind    string `json:"kind"`
+					AltText string `json:"alt_text"`
+				} `json:"media"`
+			} `json:"quoted_post"`
+			Metrics  model.PostMetrics `json:"metrics"`
+			Settling bool              `json:"settling"`
+		} `json:"entries"`
+		Events []model.SystemEvent `json:"events"`
+	}
+
+	fetchPreview := func(query string) (previewPayload, string) {
+		t.Helper()
+		rec := doJSONReq(t, env.handler, http.MethodGet, "http://localhost:8090/api/preview"+query, nil, cookie)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/preview%s = %d, want 200 (body=%s)", query, rec.Code, rec.Body.String())
+		}
+		if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+			t.Errorf("GET /api/preview%s Cache-Control = %q, want no-store", query, got)
+		}
+		raw := rec.Body.String()
+		if strings.Contains(raw, "javascript:") || strings.Contains(raw, "data:text/html") {
+			t.Fatalf("unsafe URL leaked in preview %s:\n%s", query, raw)
+		}
+		var p previewPayload
+		if err := json.Unmarshal(rec.Body.Bytes(), &p); err != nil {
+			t.Fatalf("decode preview %s: %v", query, err)
+		}
+		var atomCheck struct {
+			XMLName xml.Name `xml:"feed"`
+			Xmlns   string   `xml:"xmlns,attr"`
+			Entries []struct {
+				ID string `xml:"id"`
+			} `xml:"entry"`
+		}
+		if err := xml.Unmarshal([]byte(p.AtomXML), &atomCheck); err != nil {
+			t.Fatalf("invalid atom_xml in %s: %v\n%s", query, err, p.AtomXML)
+		}
+		if atomCheck.Xmlns != "http://www.w3.org/2005/Atom" {
+			t.Errorf("atom_xml xmlns = %q", atomCheck.Xmlns)
+		}
+		var jfCheck map[string]any
+		if err := json.Unmarshal([]byte(p.JSONFeed), &jfCheck); err != nil {
+			t.Fatalf("invalid json_feed in %s: %v", query, err)
+		}
+		if jfCheck["version"] != "https://jsonfeed.org/version/1.1" {
+			t.Errorf("json_feed version = %v", jfCheck["version"])
+		}
+		return p, raw
+	}
+
+	// 1. scope=all
+	allPrev, allRaw := fetchPreview("?scope=all")
+	if allPrev.Scope != "all" || allPrev.Title != "Feedback" || allPrev.TotalItems != 3 || len(allPrev.Entries) != 3 {
+		t.Fatalf("scope=all summary mismatch: scope=%q title=%q total=%d len=%d", allPrev.Scope, allPrev.Title, allPrev.TotalItems, len(allPrev.Entries))
+	}
+	if allPrev.AtomURL != "https://magic-kingdom.trout-rigel.ts.net:8444/feeds/"+tok+"/all.atom" ||
+		allPrev.JSONURL != "https://magic-kingdom.trout-rigel.ts.net:8444/feeds/"+tok+"/all.json" {
+		t.Fatalf("scope=all feed URLs = (%q, %q)", allPrev.AtomURL, allPrev.JSONURL)
+	}
+	for _, hidden := range []string{"HIDDEN_DISABLED_SOURCE_POST", "HIDDEN_DISABLED_PLATFORM_POST"} {
+		if strings.Contains(allRaw, hidden) {
+			t.Fatalf("scope=all leaked %s", hidden)
+		}
+	}
+
+	// Fresh settling entry first.
+	fresh := allPrev.Entries[0]
+	if !fresh.Settling || fresh.IsThread || fresh.PartCount != 1 || fresh.RepostedBy == "" || fresh.ReplyToHandle != "erin" {
+		t.Fatalf("fresh settling entry mismatch: %+v", fresh)
+	}
+	if fresh.Media == nil || len(fresh.Media) != 0 || fresh.OutboundURLs == nil || len(fresh.OutboundURLs) != 0 {
+		t.Fatalf("expected non-nil empty Media and OutboundURLs slices, got media=%#v urls=%#v", fresh.Media, fresh.OutboundURLs)
+	}
+
+	// Unrolled 2-part thread second.
+	thread := allPrev.Entries[1]
+	if thread.Settling || !thread.IsThread || thread.PartCount != 2 || len(thread.BodyParts) != 2 ||
+		thread.BodyParts[0] != "Thread part one" || thread.BodyParts[1] != "Thread part two" {
+		t.Fatalf("thread entry mismatch: %+v", thread)
+	}
+	if thread.AuthorURL != "" {
+		t.Errorf("expected unsafe AuthorURL cleared, got %q", thread.AuthorURL)
+	}
+	if len(thread.OutboundURLs) != 1 || thread.OutboundURLs[0].ResolvedURL != "https://example.com/article" {
+		t.Errorf("unexpected outbound_urls: %+v", thread.OutboundURLs)
+	}
+	wantMediaURL := "/media/" + tok + "/" + asset.SHA256 + "." + asset.Ext
+	if len(thread.Media) != 1 || thread.Media[0].URL != wantMediaURL || thread.Media[0].Kind != "image" || thread.Media[0].AltText != "Chart" {
+		t.Errorf("unexpected media: %+v (want url=%q)", thread.Media, wantMediaURL)
+	}
+	if thread.QuotedPost == nil || thread.QuotedPost.BodyText != "Quoted insight" || thread.QuotedPost.AuthorURL != "" ||
+		len(thread.QuotedPost.OutboundURLs) != 1 || len(thread.QuotedPost.Media) != 1 || thread.QuotedPost.Media[0].URL != wantMediaURL {
+		t.Errorf("unexpected quoted_post: %+v", thread.QuotedPost)
+	}
+	if thread.Metrics.Likes != 15 || thread.Metrics.Reposts != 4 || thread.Metrics.Replies != 2 {
+		t.Errorf("unexpected metrics: %+v", thread.Metrics)
+	}
+
+	// 2. scope=platform
+	xPrev, xRaw := fetchPreview("?scope=platform&platform=x")
+	if xPrev.Scope != "platform" || xPrev.TotalItems != 2 || strings.Contains(xRaw, "Threads hello") || strings.Contains(xRaw, "HIDDEN_DISABLED_SOURCE_POST") {
+		t.Fatalf("scope=platform&platform=x mismatch: total=%d raw=%s", xPrev.TotalItems, xRaw)
+	}
+	if !strings.HasSuffix(xPrev.AtomURL, "/feeds/"+tok+"/x/all.atom") || !strings.HasSuffix(xPrev.JSONURL, "/feeds/"+tok+"/x/all.json") {
+		t.Errorf("platform feed URLs = (%q, %q)", xPrev.AtomURL, xPrev.JSONURL)
+	}
+
+	liPrev, liRaw := fetchPreview("?scope=platform&platform=linkedin")
+	if liPrev.TotalItems != 0 || len(liPrev.Entries) != 0 || strings.Contains(liRaw, "HIDDEN_DISABLED_PLATFORM_POST") {
+		t.Fatalf("disabled platform linkedin leaked posts: %s", liRaw)
+	}
+
+	// 3. scope=source (including limit=1 and direct preview of disabled source)
+	srcPrev, _ := fetchPreview("?scope=source&source_id=" + itoa64(srcX.ID) + "&limit=1")
+	if srcPrev.Scope != "source" || srcPrev.TotalItems != 1 || len(srcPrev.Entries) != 1 {
+		t.Fatalf("scope=source limit=1 mismatch: total=%d len=%d", srcPrev.TotalItems, len(srcPrev.Entries))
+	}
+	if !strings.HasSuffix(srcPrev.AtomURL, "/feeds/"+tok+"/x/following.atom") || !strings.HasSuffix(srcPrev.JSONURL, "/feeds/"+tok+"/x/following.json") {
+		t.Errorf("source feed URLs = (%q, %q)", srcPrev.AtomURL, srcPrev.JSONURL)
+	}
+
+	disPrev, _ := fetchPreview("?scope=source&source_id=" + itoa64(srcDisabled.ID))
+	if disPrev.TotalItems != 1 || len(disPrev.Entries) != 1 || disPrev.Entries[0].BodyParts[0] != "HIDDEN_DISABLED_SOURCE_POST" {
+		t.Fatalf("direct preview of disabled source mismatch: %+v", disPrev)
+	}
+
+	// 4. scope=status
+	stPrev, _ := fetchPreview("?scope=status")
+	if stPrev.Scope != "status" || stPrev.Title != "Feedback Status" || len(stPrev.Events) != 2 {
+		t.Fatalf("scope=status mismatch: scope=%q title=%q len=%d", stPrev.Scope, stPrev.Title, len(stPrev.Events))
+	}
+	if !strings.HasSuffix(stPrev.AtomURL, "/feeds/"+tok+"/status.atom") || !strings.HasSuffix(stPrev.JSONURL, "/feeds/"+tok+"/status.json") {
+		t.Errorf("status feed URLs = (%q, %q)", stPrev.AtomURL, stPrev.JSONURL)
+	}
+	if stPrev.Events[0].ActionURL != "" || stPrev.Events[1].ActionURL != "https://magic-kingdom.trout-rigel.ts.net:8444/browser" {
+		t.Errorf("unexpected status event ActionURLs: %+v", stPrev.Events)
+	}
+}

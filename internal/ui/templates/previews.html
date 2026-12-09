@@ -1,0 +1,19 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>{{template "head" .}}</head>
+<body data-page="previews">
+  {{template "topbar" .}}
+  <main class="container">
+    <div id="preview-notice" class="banner hidden" role="status"></div>
+    <div class="preview-layout">
+      <aside class="panel preview-rail"><div class="preview-rail-head">All feeds</div><div id="preview-feed-list" class="preview-feed-list"></div></aside>
+      <section class="panel preview-pane">
+        <div class="preview-head"><div><h1 id="preview-title" class="preview-title">Feed Preview</h1><div id="preview-meta" class="muted">Select a feed to preview.</div></div><div class="btn-row"><button id="preview-refresh-btn" type="button" class="btn btn-sm">Refresh</button><button id="preview-copy-atom" type="button" class="btn btn-sm">Copy Atom URL</button><button id="preview-copy-json" type="button" class="btn btn-sm">Copy JSON URL</button></div></div>
+        <div class="tab-bar" role="tablist" aria-label="Preview format"><button type="button" class="tab-btn active" role="tab" aria-selected="true" data-preview-tab="rendered">Rendered</button><button type="button" class="tab-btn" role="tab" aria-selected="false" data-preview-tab="atom">Atom XML</button><button type="button" class="tab-btn" role="tab" aria-selected="false" data-preview-tab="json">JSON Feed</button></div>
+        <div id="preview-rendered"></div><div id="preview-atom-wrap" class="hidden"><pre id="preview-atom" class="code-block"></pre></div><div id="preview-json-wrap" class="hidden"><pre id="preview-json" class="code-block"></pre></div>
+      </section>
+    </div>
+  </main>
+  <script src="/static/app.js"></script>
+</body>
+</html>

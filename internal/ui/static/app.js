@@ -386,6 +386,10 @@
         loginLink.textContent = "Log in via Browser";
         actions.appendChild(loginLink);
 
+        const prevPlatLink = el("a", "btn btn-sm", "Preview platform");
+        prevPlatLink.href = "/previews?scope=platform&platform=" + encodeURIComponent(plat.name);
+        actions.appendChild(prevPlatLink);
+
         if (plat.status === "needs_login") {
           const readyBtn = document.createElement("button");
           readyBtn.type = "button";
@@ -501,6 +505,10 @@
           copyText(jsonURL, copyJsonBtn);
         });
         actRow.appendChild(copyJsonBtn);
+
+        const prevSrcLink = el("a", "btn btn-sm", "Preview");
+        prevSrcLink.href = "/previews?scope=source&source_id=" + encodeURIComponent(src.id);
+        actRow.appendChild(prevSrcLink);
 
         const capBtn = document.createElement("button");
         capBtn.type = "button";
@@ -887,12 +895,198 @@
     refresh();
   }
 
+  function el(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined && text !== null) node.textContent = text;
+    return node;
+  }
+  function extLink(href, text, cls) {
+    const a = el("a", cls, text);
+    a.href = href;
+    a.target = "_blank";
+    a.rel = "noopener noreferrer";
+    return a;
+  }
+  function safeHttpUrl(raw) {
+    try {
+      const u = new URL(String(raw || "").trim());
+      return u.protocol === "http:" || u.protocol === "https:" ? u.href : "";
+    } catch (_e) { return ""; }
+  }
+  function safeMediaUrl(raw) {
+    const s = String(raw || "").trim();
+    return (s.startsWith("/media/") && !s.startsWith("//") && !s.includes("\\")) ? s : safeHttpUrl(s);
+  }
+  function safeActionUrl(raw) {
+    const s = String(raw || "").trim();
+    return (s.startsWith("/") && !s.startsWith("//") && !s.includes(":") && !s.includes("\\")) ? s : safeHttpUrl(s);
+  }
+  function authorLabel(name, handle) {
+    const h = handle ? "@" + handle.replace(/^@/, "") : "";
+    return name && h ? name + " (" + h + ")" : (name || h || "Unknown");
+  }
+  function formatMetrics(m) {
+    if (!m) return "";
+    return [["likes", m.likes], ["reposts", m.reposts], ["replies", m.replies], ["quotes", m.quotes], ["bookmarks", m.bookmarks], ["views", m.views]]
+      .filter(function (x) { return x[1] > 0; })
+      .map(function (x) { return x[1] + " " + x[0]; })
+      .join(" \u00b7 ");
+  }
+
+  function initPreviews() {
+    const $ = function (id) { return document.getElementById(id); };
+    const noticeEl = $("preview-notice"), feedList = $("preview-feed-list"), renderedEl = $("preview-rendered");
+    const copyAtomBtn = $("preview-copy-atom"), copyJsonBtn = $("preview-copy-json");
+    const p = new URLSearchParams(window.location.search), initScope = (p.get("scope") || "all").toLowerCase();
+    let activeSpec = initScope === "source" && p.get("source_id") ? { scope: "source", source_id: p.get("source_id") }
+      : initScope === "platform" && PLATFORM_KINDS[p.get("platform")] ? { scope: "platform", platform: p.get("platform") }
+      : initScope === "status" ? { scope: "status" } : { scope: "all" };
+    let currentPreview = null, currentStatus = null;
+    function specQuery(spec) {
+      if (spec.scope === "source") return "?scope=source&source_id=" + encodeURIComponent(spec.source_id);
+      if (spec.scope === "platform") return "?scope=platform&platform=" + encodeURIComponent(spec.platform);
+      return spec.scope === "status" ? "?scope=status" : "?scope=all";
+    }
+    function setTab(tab) {
+      document.querySelectorAll("[data-preview-tab]").forEach(function (b) { const on = b.dataset.previewTab === tab; b.classList.toggle("active", on); b.setAttribute("aria-selected", on ? "true" : "false"); });
+      renderedEl.classList.toggle("hidden", tab !== "rendered"); $("preview-atom-wrap").classList.toggle("hidden", tab !== "atom"); $("preview-json-wrap").classList.toggle("hidden", tab !== "json");
+    }
+    function appendAttachments(parent, links, media, permalink) {
+      const safe = (links || []).filter(function (u) { return safeHttpUrl(u.resolved_url) || safeHttpUrl(u.raw_url); });
+      if (safe.length) {
+        const box = el("div", "preview-links");
+        safe.forEach(function (u) {
+          const href = safeHttpUrl(u.resolved_url) || safeHttpUrl(u.raw_url), row = el("div");
+          row.appendChild(extLink(href, u.title || u.display_url || href));
+          if (u.description) row.appendChild(el("span", "muted", " \u00b7 " + u.description));
+          box.appendChild(row);
+        });
+        parent.appendChild(box);
+      }
+      const valid = (media || []).filter(function (m) { return safeMediaUrl(m.url); });
+      if (!valid.length) return;
+      const gallery = el("div", "preview-media"); let hasVideo = false;
+      valid.forEach(function (m) {
+        if (String(m.kind || "").toLowerCase() === "video") hasVideo = true;
+        const img = document.createElement("img");
+        img.src = safeMediaUrl(m.url); img.alt = m.alt_text || ""; img.loading = "lazy";
+        gallery.appendChild(img);
+      });
+      parent.appendChild(gallery);
+      if (hasVideo && safeHttpUrl(permalink)) parent.appendChild(extLink(safeHttpUrl(permalink), "Video post: watch original", "muted"));
+    }
+    function renderCards(data) {
+      const items = data.scope === "status" ? data.events : data.entries;
+      if (!items || !items.length) {
+        const box = el("div", "preview-empty"), row = el("div", "btn-row"); box.appendChild(el("div", "muted", "No items captured in this feed yet."));
+        if (activeSpec.scope === "source" && activeSpec.source_id) {
+          const capBtn = el("button", "btn btn-sm btn-primary", "Capture now"); capBtn.type = "button";
+          capBtn.addEventListener("click", async function () {
+            clearNotice(noticeEl); capBtn.disabled = true; capBtn.textContent = "Capturing...";
+            try { const r = await api("/api/sources/" + encodeURIComponent(activeSpec.source_id) + "/capture", { method: "POST" }); showNotice(noticeEl, "Captured " + r.captured_count + " posts.", "ok"); await refreshAll(); }
+            catch (err) { showNotice(noticeEl, err.message, "err"); capBtn.textContent = "Capture now"; capBtn.disabled = false; }
+          });
+          row.appendChild(capBtn);
+        }
+        const m = activeSpec.scope === "source" && currentStatus && (currentStatus.sources || []).find(function (s) { return String(s.id) === String(activeSpec.source_id); });
+        const openPlat = activeSpec.scope === "platform" ? activeSpec.platform : (m ? m.platform : "");
+        const bLink = el("a", "btn btn-sm", "Open Browser"); bLink.href = openPlat ? "/browser?open=" + encodeURIComponent(openPlat) : "/browser";
+        row.appendChild(bLink); box.appendChild(row); renderedEl.replaceChildren(box); return;
+      }
+      const frag = document.createDocumentFragment();
+      items.forEach(function (item) {
+        const card = el("article", "preview-card"), head = el("div", "preview-card-head"), left = el("div", "preview-badges");
+        const rawTime = data.scope === "status" ? item.created_at : item.published_at, ts = el("span", "muted", formatRelativeTime(rawTime));
+        if (rawTime) ts.title = rawTime;
+        if (data.scope === "status") {
+          left.append(el("span", "pill " + (item.level === "error" ? "err" : item.level === "warn" ? "warn" : "muted"), item.level || "info"), el("strong", null, item.title));
+          if (item.platform) left.insertBefore(el("span", "pill muted", PLATFORM_NAMES[item.platform] || item.platform), left.lastChild);
+          head.append(left, ts); card.appendChild(head);
+          if (item.message) card.appendChild(el("p", "preview-text", item.message));
+          if (safeActionUrl(item.action_url)) { const a = el("a", null, "Open Feedback"); a.href = safeActionUrl(item.action_url); card.appendChild(a); }
+        } else {
+          const aUrl = safeHttpUrl(item.author_url), disp = authorLabel(item.author_name, item.author_handle);
+          left.appendChild(aUrl ? extLink(aUrl, disp, "preview-author") : el("span", "preview-author", disp));
+          if (item.platform) left.appendChild(el("span", "pill muted", PLATFORM_NAMES[item.platform] || item.platform));
+          if (item.is_thread && item.part_count > 1) left.appendChild(el("span", "pill muted", "[Thread \u00b7 " + item.part_count + "]"));
+          if (item.reposted_by) left.appendChild(el("span", "pill muted", "RT by " + item.reposted_by));
+          if (item.reply_to_handle) left.appendChild(el("span", "pill muted", "Reply to @" + item.reply_to_handle.replace(/^@/, "")));
+          if (item.settling) left.appendChild(el("span", "pill warn", "Settling"));
+          head.append(left, ts); card.appendChild(head);
+          (item.body_parts || []).forEach(function (text, idx, arr) {
+            if (arr.length > 1) card.appendChild(el("div", "preview-part-label", "Part " + (idx + 1) + " of " + arr.length));
+            if (text && text.trim()) card.appendChild(el("p", "preview-text", text));
+          });
+          appendAttachments(card, item.outbound_urls, item.media, item.permalink);
+          if (item.quoted_post) {
+            const qp = item.quoted_post, qBox = el("div", "preview-quote");
+            qBox.appendChild(el("strong", null, authorLabel(qp.author_name, qp.author_handle)));
+            if (qp.body_text) qBox.appendChild(el("p", "preview-text", qp.body_text));
+            appendAttachments(qBox, qp.outbound_urls, qp.media, qp.permalink);
+            if (safeHttpUrl(qp.permalink)) qBox.appendChild(extLink(safeHttpUrl(qp.permalink), "Quoted post", "muted"));
+            card.appendChild(qBox);
+          }
+          const footer = el("div", "preview-footer"), stats = formatMetrics(item.metrics), perm = safeHttpUrl(item.permalink);
+          if (stats) footer.appendChild(el("span", null, stats));
+          if (perm) footer.appendChild(extLink(perm, "View original"));
+          if (footer.childNodes.length) card.appendChild(footer);
+        }
+        frag.appendChild(card);
+      });
+      renderedEl.replaceChildren(frag);
+    }
+    function renderRail(status) {
+      const frag = document.createDocumentFragment();
+      function addBtn(label, spec, metaText, pillText) {
+        const same = activeSpec.scope === spec.scope && String(activeSpec.platform || "") === String(spec.platform || "") && String(activeSpec.source_id || "") === String(spec.source_id || "");
+        const btn = el("button", "feed-nav-btn" + (same ? " active" : "")); btn.type = "button"; btn.appendChild(el("span", "feed-nav-main", label));
+        if (metaText || pillText) { const meta = el("span", "feed-nav-meta"); if (pillText) meta.appendChild(el("span", "pill muted", pillText)); if (metaText) meta.appendChild(el("span", "mono", metaText)); btn.appendChild(meta); }
+        btn.addEventListener("click", function () { activeSpec = spec; renderRail(currentStatus); loadPreview(spec, true); });
+        frag.appendChild(btn);
+      }
+      frag.appendChild(el("div", "preview-group", "Combined")); addBtn("All Platforms", { scope: "all" }); addBtn("Feedback Status", { scope: "status" });
+      frag.appendChild(el("div", "preview-group", "Platforms"));
+      ((status && status.platforms) || [{ name: "x" }, { name: "threads" }, { name: "linkedin" }]).forEach(function (pl) { addBtn("All " + (PLATFORM_NAMES[pl.name] || pl.name), { scope: "platform", platform: pl.name }, pl.enabled === false ? "off" : ""); });
+      frag.appendChild(el("div", "preview-group", "Sources and searches")); const srcs = (status && status.sources) || [];
+      if (!srcs.length) frag.appendChild(el("div", "muted", "No sources configured."));
+      srcs.forEach(function (src) { addBtn(src.title, { scope: "source", source_id: String(src.id) }, String(src.last_item_count || 0) + (src.enabled ? "" : " off"), PLATFORM_NAMES[src.platform] || src.platform); });
+      feedList.replaceChildren(frag);
+    }
+    async function loadPreview(spec, updateURL) {
+      clearNotice(noticeEl); const qs = specQuery(spec);
+      if (updateURL) window.history.replaceState(null, "", "/previews" + qs);
+      try {
+        const data = await api("/api/preview" + qs + "&limit=25"); currentPreview = data;
+        $("preview-title").textContent = data.title || "Feed Preview";
+        $("preview-meta").textContent = (data.total_items || 0) + (data.scope === "status" ? " events" : " items") + (data.subtitle ? " \u00b7 " + data.subtitle : "");
+        $("preview-atom").textContent = data.atom_xml || ""; $("preview-json").textContent = data.json_feed || ""; copyAtomBtn.disabled = !data.atom_url; copyJsonBtn.disabled = !data.json_url; renderCards(data);
+      } catch (err) {
+        if (err.status === 401) { window.location.href = "/login"; return; }
+        currentPreview = null; $("preview-title").textContent = "Preview unavailable"; $("preview-meta").textContent = "";
+        $("preview-atom").textContent = ""; $("preview-json").textContent = ""; copyAtomBtn.disabled = true; copyJsonBtn.disabled = true; renderedEl.replaceChildren();
+        showNotice(noticeEl, err.message, "err");
+      }
+    }
+    async function refreshAll() {
+      try { currentStatus = await api("/api/status"); bindGlobalTopbar(currentStatus); renderRail(currentStatus); await loadPreview(activeSpec, false); }
+      catch (err) { if (err.status === 401) { window.location.href = "/login"; return; } showNotice(noticeEl, err.message, "err"); }
+    }
+    document.querySelectorAll("[data-preview-tab]").forEach(function (btn) { btn.addEventListener("click", function () { setTab(btn.dataset.previewTab); }); });
+    $("preview-refresh-btn").addEventListener("click", refreshAll);
+    copyAtomBtn.addEventListener("click", function () { if (currentPreview && currentPreview.atom_url) copyText(currentPreview.atom_url, copyAtomBtn); });
+    copyJsonBtn.addEventListener("click", function () { if (currentPreview && currentPreview.json_url) copyText(currentPreview.json_url, copyJsonBtn); });
+    setupTopbarHandlers(refreshAll); setTab("rendered"); refreshAll();
+  }
+
   if (PAGE === "setup") {
     initAuthForm("/api/auth/setup");
   } else if (PAGE === "login") {
     initAuthForm("/api/auth/login");
   } else if (PAGE === "dashboard") {
     initDashboard();
+  } else if (PAGE === "previews") {
+    initPreviews();
   } else if (PAGE === "browser") {
     initBrowser();
   } else if (PAGE === "debug") {
