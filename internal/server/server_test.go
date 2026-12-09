@@ -1917,3 +1917,164 @@ func TestPreviewAPIAuthValidationAndScopes(t *testing.T) {
 		t.Errorf("app.js missing replies: [15, 30] in DEFAULT_INTERVALS.linkedin")
 	}
 }
+
+func TestSourcesManifestEndpoint(t *testing.T) {
+	env := newTestEnv(t, func(c *config.Config) {
+		c.PublicURL = "https://magic-kingdom.trout-rigel.ts.net:8444/"
+	})
+	ctx := context.Background()
+
+	tok, err := env.authMgr.FeedToken(ctx)
+	if err != nil {
+		t.Fatalf("FeedToken: %v", err)
+	}
+
+	// Wrong token returns 404.
+	recBad := doJSONReq(t, env.handler, http.MethodGet, "http://localhost:8090/feeds/wrong-token/sources.json", nil, nil)
+	if recBad.Code != http.StatusNotFound {
+		t.Fatalf("GET wrong token sources.json = %d, want 404", recBad.Code)
+	}
+
+	// Disable threads platform, enable linkedin platform, and disable x/bookmarks source.
+	if err := env.store.SetPlatformEnabled(ctx, model.PlatformThreads, false); err != nil {
+		t.Fatalf("SetPlatformEnabled threads false: %v", err)
+	}
+	if err := env.store.SetPlatformEnabled(ctx, model.PlatformLinkedIn, true); err != nil {
+		t.Fatalf("SetPlatformEnabled linkedin true: %v", err)
+	}
+	xBookmarks, err := env.store.GetSourceBySlug(ctx, model.PlatformX, "bookmarks")
+	if err != nil {
+		t.Fatalf("GetSourceBySlug x/bookmarks: %v", err)
+	}
+	disabled := false
+	if _, err := env.store.UpdateSource(ctx, xBookmarks.ID, db.SourcePatch{Enabled: &disabled}); err != nil {
+		t.Fatalf("UpdateSource x/bookmarks: %v", err)
+	}
+
+	// Seed 2 posts and a poll timestamp in x/following.
+	xFollowing, err := env.store.GetSourceBySlug(ctx, model.PlatformX, "following")
+	if err != nil {
+		t.Fatalf("GetSourceBySlug x/following: %v", err)
+	}
+	t0 := time.Date(2026, 12, 9, 18, 38, 55, 0, time.UTC)
+	for _, rid := range []string{"m1", "m2"} {
+		p, err := env.store.UpsertPost(ctx, model.Post{
+			Platform:     model.PlatformX,
+			RemoteID:     rid,
+			AuthorHandle: "alice",
+			BodyText:     "Post " + rid,
+			Permalink:    "https://x.com/alice/status/" + rid,
+			PublishedAt:  t0,
+		})
+		if err != nil {
+			t.Fatalf("UpsertPost %s: %v", rid, err)
+		}
+		if err := env.store.LinkSourcePost(ctx, xFollowing.ID, p.ID, t0); err != nil {
+			t.Fatalf("LinkSourcePost %s: %v", rid, err)
+		}
+	}
+	if err := env.store.RecordSourcePoll(ctx, xFollowing.ID, t0, t0.Add(15*time.Minute), "", 2); err != nil {
+		t.Fatalf("RecordSourcePoll x/following: %v", err)
+	}
+
+	rec := doJSONReq(t, env.handler, http.MethodGet, "http://localhost:8090/feeds/"+tok+"/sources.json", nil, nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET sources.json = %d, want 200 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Content-Type"); got != "application/json; charset=utf-8" {
+		t.Errorf("Content-Type = %q, want application/json; charset=utf-8", got)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q, want no-store", got)
+	}
+
+	var manifest struct {
+		Version   int    `json:"version"`
+		Generator string `json:"generator"`
+		BaseURL   string `json:"base_url"`
+		Sources   []struct {
+			ID              int64      `json:"id"`
+			Platform        string     `json:"platform"`
+			Kind            string     `json:"kind"`
+			Title           string     `json:"title"`
+			Slug            string     `json:"slug"`
+			Enabled         bool       `json:"enabled"`
+			StoredItemCount int        `json:"stored_item_count"`
+			LastPolledAt    *time.Time `json:"last_polled_at"`
+			JSONURL         string     `json:"json_url"`
+			AtomURL         string     `json:"atom_url"`
+		} `json:"sources"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &manifest); err != nil {
+		t.Fatalf("decode sources.json: %v", err)
+	}
+	if manifest.Version != 1 {
+		t.Errorf("version = %d, want 1", manifest.Version)
+	}
+	if manifest.Generator != "Feedback" {
+		t.Errorf("generator = %q, want Feedback", manifest.Generator)
+	}
+	if manifest.BaseURL != "https://magic-kingdom.trout-rigel.ts.net:8444" {
+		t.Errorf("base_url = %q, want https://magic-kingdom.trout-rigel.ts.net:8444", manifest.BaseURL)
+	}
+
+	wantKeys := []string{
+		"linkedin/following",
+		"linkedin/mentions",
+		"linkedin/replies",
+		"x/following",
+		"x/mentions",
+	}
+	if len(manifest.Sources) != len(wantKeys) {
+		t.Fatalf("len(sources) = %d, want %d: %+v", len(manifest.Sources), len(wantKeys), manifest.Sources)
+	}
+	for i, src := range manifest.Sources {
+		gotKey := src.Platform + "/" + src.Slug
+		if gotKey != wantKeys[i] {
+			t.Errorf("sources[%d] = %q, want %q", i, gotKey, wantKeys[i])
+		}
+		if !src.Enabled {
+			t.Errorf("sources[%d] (%s) enabled = false, want true", i, gotKey)
+		}
+		if src.Kind == "" || src.Title == "" || src.ID <= 0 {
+			t.Errorf("sources[%d] missing metadata: %+v", i, src)
+		}
+		wantJSONURL := "https://magic-kingdom.trout-rigel.ts.net:8444/feeds/" + url.PathEscape(tok) + "/" + url.PathEscape(src.Platform) + "/" + url.PathEscape(src.Slug) + ".json"
+		wantAtomURL := "https://magic-kingdom.trout-rigel.ts.net:8444/feeds/" + url.PathEscape(tok) + "/" + url.PathEscape(src.Platform) + "/" + url.PathEscape(src.Slug) + ".atom"
+		if src.JSONURL != wantJSONURL {
+			t.Errorf("sources[%d] json_url = %q, want %q", i, src.JSONURL, wantJSONURL)
+		}
+		if src.AtomURL != wantAtomURL {
+			t.Errorf("sources[%d] atom_url = %q, want %q", i, src.AtomURL, wantAtomURL)
+		}
+		if gotKey == "x/following" {
+			if src.StoredItemCount != 2 {
+				t.Errorf("x/following stored_item_count = %d, want 2", src.StoredItemCount)
+			}
+			if src.LastPolledAt == nil || !src.LastPolledAt.Equal(t0) {
+				t.Errorf("x/following last_polled_at = %v, want %v", src.LastPolledAt, t0)
+			}
+		} else {
+			if src.StoredItemCount != 0 {
+				t.Errorf("%s stored_item_count = %d, want 0", gotKey, src.StoredItemCount)
+			}
+			if src.LastPolledAt != nil {
+				t.Errorf("%s last_polled_at = %v, want nil", gotKey, src.LastPolledAt)
+			}
+		}
+	}
+
+	// Disabling remaining platforms returns an empty JSON array (never null).
+	for _, p := range []string{model.PlatformX, model.PlatformLinkedIn} {
+		if err := env.store.SetPlatformEnabled(ctx, p, false); err != nil {
+			t.Fatalf("SetPlatformEnabled %s false: %v", p, err)
+		}
+	}
+	recEmpty := doJSONReq(t, env.handler, http.MethodGet, "http://localhost:8090/feeds/"+tok+"/sources.json", nil, nil)
+	if recEmpty.Code != http.StatusOK {
+		t.Fatalf("GET empty sources.json = %d, want 200", recEmpty.Code)
+	}
+	if !strings.Contains(recEmpty.Body.String(), `"sources":[]`) {
+		t.Fatalf("expected empty sources array, got %s", recEmpty.Body.String())
+	}
+}

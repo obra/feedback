@@ -14,6 +14,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -143,6 +144,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /feeds/{token}/all.atom", s.withFeedToken(s.handleAllFeed(true)))
 	s.mux.HandleFunc("GET /feeds/{token}/all.json", s.withFeedToken(s.handleAllFeed(false)))
 	s.mux.HandleFunc("GET /feeds/{token}/all.opml", s.withFeedToken(s.handleOPML))
+	s.mux.HandleFunc("GET /feeds/{token}/sources.json", s.withFeedToken(s.handleSourcesManifest))
 	s.mux.HandleFunc("GET /feeds/{token}/{platform}/all.atom", s.withFeedToken(s.handlePlatformFeed(true)))
 	s.mux.HandleFunc("GET /feeds/{token}/{platform}/all.json", s.withFeedToken(s.handlePlatformFeed(false)))
 	s.mux.HandleFunc("GET /feeds/{token}/{platform}/{file}", s.withFeedToken(s.handleSourceFeed))
@@ -1270,6 +1272,81 @@ func (s *Server) handleOPML(w http.ResponseWriter, r *http.Request, token string
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(raw)
 	}
+}
+
+type sourceManifestEntry struct {
+	ID              int64      `json:"id"`
+	Platform        string     `json:"platform"`
+	Kind            string     `json:"kind"`
+	Title           string     `json:"title"`
+	Slug            string     `json:"slug"`
+	Enabled         bool       `json:"enabled"`
+	StoredItemCount int        `json:"stored_item_count"`
+	LastPolledAt    *time.Time `json:"last_polled_at,omitempty"`
+	JSONURL         string     `json:"json_url"`
+	AtomURL         string     `json:"atom_url"`
+}
+
+type sourcesManifestResponse struct {
+	Version   int                   `json:"version"`
+	Generator string                `json:"generator"`
+	BaseURL   string                `json:"base_url"`
+	Sources   []sourceManifestEntry `json:"sources"`
+}
+
+func (s *Server) handleSourcesManifest(w http.ResponseWriter, r *http.Request, token string) {
+	ctx := r.Context()
+	platforms, err := s.store.ListPlatforms(ctx)
+	if err != nil {
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	enabledPlatforms := make(map[string]bool, len(platforms))
+	for _, p := range platforms {
+		enabledPlatforms[p.Name] = p.Enabled
+	}
+
+	sources, err := s.store.ListSources(ctx, "")
+	if err != nil {
+		http.Error(w, "internal server error", http.StatusInternalServerError)
+		return
+	}
+	sort.Slice(sources, func(i, j int) bool {
+		if sources[i].Platform != sources[j].Platform {
+			return sources[i].Platform < sources[j].Platform
+		}
+		return sources[i].ID < sources[j].ID
+	})
+
+	base := strings.TrimRight(resolveBaseURL(r, s.cfg), "/")
+	escToken := url.PathEscape(token)
+	entries := make([]sourceManifestEntry, 0, len(sources))
+	for _, src := range sources {
+		if !src.Enabled || !enabledPlatforms[src.Platform] {
+			continue
+		}
+		escPlatform := url.PathEscape(src.Platform)
+		escSlug := url.PathEscape(src.Slug)
+		entries = append(entries, sourceManifestEntry{
+			ID:              src.ID,
+			Platform:        src.Platform,
+			Kind:            src.Kind,
+			Title:           src.Title,
+			Slug:            src.Slug,
+			Enabled:         src.Enabled,
+			StoredItemCount: src.StoredItemCount,
+			LastPolledAt:    src.LastPolledAt,
+			JSONURL:         base + "/feeds/" + escToken + "/" + escPlatform + "/" + escSlug + ".json",
+			AtomURL:         base + "/feeds/" + escToken + "/" + escPlatform + "/" + escSlug + ".atom",
+		})
+	}
+
+	writeJSON(w, http.StatusOK, sourcesManifestResponse{
+		Version:   1,
+		Generator: "Feedback",
+		BaseURL:   base,
+		Sources:   entries,
+	})
 }
 
 func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request, _ string) {
