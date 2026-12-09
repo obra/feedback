@@ -1454,4 +1454,98 @@ func TestLinkedInDOMFallbackNodeExecution(t *testing.T) {
 	if !strings.Contains(rp.BodyText, "Han-Shen (Han) Yuan") {
 		t.Errorf("rp.BodyText missing commenter name: %q", rp.BodyText)
 	}
+
+	// 5. Round 2 regressions:
+	//    a) Single card mixing post-only link AND commentUrn link for same post stays ONE card (not split!).
+	//    b) Two <div>-only sibling cards on same post without commentUrn stay TWO separate cards.
+	//    c) Non-profile LinkedIn AuthorURLs (/login?next=/in/alice, /me/profile-views/, /in/) are rejected in Go ParseDOMFallback.
+	//    d) "Alice reacted to a post that you commented on", "Alice liked a post that mentioned you", "Bob loved this" are filtered,
+	//       while "Alice commented on a post you liked" is kept.
+	mixedCardAndDivListTree := `{
+		"tag": "html", "children": [{"tag": "body", "children": [{"tag": "main", "children": [{"tag": "div", "children": [
+			{"tag": "article", "children": [
+				{"tag": "div", "children": [
+					{"tag": "a", "attrs": {"href": "/in/carol/"}, "children": [
+						{"tag": "img", "attrs": {"src": "https://media.licdn.com/dms/image/profile-displayphoto-3/carol.jpg", "alt": "Photo of Carol"}}
+					]},
+					{"tag": "a", "attrs": {"href": "/feed/update/urn:li:activity:9300/"}, "text": "post link"}
+				]},
+				{"tag": "div", "children": [
+					{"tag": "a", "attrs": {"href": "/feed/update/urn:li:activity:9300/?commentUrn=urn%3Ali%3Acomment%3A93001"}, "children": [
+						{"tag": "p", "children": [{"tag": "strong", "text": "Carol"}, {"tag": "span", "text": " commented on a post you liked"}]},
+						{"tag": "p", "text": "Loved seeing this ship!"}
+					]}
+				]},
+				{"tag": "p", "text": "2h"}
+			]},
+			{"tag": "article", "children": [
+				{"tag": "a", "attrs": {"href": "/in/noisy-1/"}, "text": "Noisy One"},
+				{"tag": "a", "attrs": {"href": "/feed/update/urn:li:activity:9301/"}, "children": [
+					{"tag": "p", "text": "Alice reacted to a post that you commented on"}
+				]},
+				{"tag": "p", "text": "1h"}
+			]},
+			{"tag": "article", "children": [
+				{"tag": "a", "attrs": {"href": "/in/noisy-2/"}, "text": "Noisy Two"},
+				{"tag": "a", "attrs": {"href": "/feed/update/urn:li:activity:9302/"}, "children": [
+					{"tag": "p", "text": "Alice liked a post that mentioned you"}
+				]},
+				{"tag": "p", "text": "1h"}
+			]},
+			{"tag": "article", "children": [
+				{"tag": "a", "attrs": {"href": "/in/noisy-3/"}, "text": "Noisy Three"},
+				{"tag": "a", "attrs": {"href": "/feed/update/urn:li:activity:9303/"}, "children": [
+					{"tag": "p", "text": "Bob loved this"}
+				]},
+				{"tag": "p", "text": "1h"}
+			]}
+		]}]}]}]
+	}`
+	rawMixed := runDOMFallbackInNode(t, a.DOMFallbackJS(model.Source{Kind: model.KindMentions}), mixedCardAndDivListTree)
+	mixedPosts, err := a.ParseDOMFallback(model.Source{Kind: model.KindMentions}, []byte(rawMixed))
+	if err != nil || len(mixedPosts) != 1 {
+		t.Fatalf("node mixed post+comment card + reaction filtering = (%+v, %v)\nraw=%s", mixedPosts, err, rawMixed)
+	}
+	if mixedPosts[0].RemoteID != "urn:li:comment:93001" || mixedPosts[0].AuthorHandle != "carol" || mixedPosts[0].AuthorAvatarURL == "" {
+		t.Errorf("mixed post+comment card split or lost actor/avatar: %+v", mixedPosts[0])
+	}
+
+	divSamePostTree := `{
+		"tag": "html", "children": [{"tag": "body", "children": [{"tag": "main", "children": [{"tag": "div", "children": [
+			{"tag": "div", "children": [
+				{"tag": "a", "attrs": {"href": "/in/alpha/"}, "text": "Alpha"},
+				{"tag": "a", "attrs": {"href": "/feed/update/urn:li:activity:9400/?highlightedUpdateUrn=urn%3Ali%3Aactivity%3A9400&highlightedUpdateType=MENTIONED_YOU_IN_THIS"}, "children": [
+					{"tag": "p", "text": "Alpha mentioned you in a post"}
+				]},
+				{"tag": "p", "text": "1d"}
+			]},
+			{"tag": "div", "children": [
+				{"tag": "a", "attrs": {"href": "/in/beta/"}, "text": "Beta"},
+				{"tag": "a", "attrs": {"href": "/feed/update/urn:li:activity:9400/?highlightedUpdateUrn=urn%3Ali%3Aactivity%3A9400&highlightedUpdateType=MENTIONED_YOU_IN_THIS"}, "children": [
+					{"tag": "p", "text": "Beta mentioned you in a post"}
+				]},
+				{"tag": "p", "text": "2d"}
+			]}
+		]}]}]}]
+	}`
+	rawDivSame := runDOMFallbackInNode(t, a.DOMFallbackJS(model.Source{Kind: model.KindMentions}), divSamePostTree)
+	divSamePosts, err := a.ParseDOMFallback(model.Source{Kind: model.KindMentions}, []byte(rawDivSame))
+	if err != nil || len(divSamePosts) != 2 {
+		t.Fatalf("div-only sibling cards on same post = (%+v, %v)\nraw=%s", divSamePosts, err, rawDivSame)
+	}
+
+	nonProfileDOM, err := a.ParseDOMFallback(model.Source{Kind: model.KindMentions}, []byte(`[
+		{"remote_id":"urn:li:comment:9501","author_name":"Alice","author_url":"https://www.linkedin.com/login?next=/in/alice","body_text":"Hi","permalink":"https://www.linkedin.com/feed/update/urn:li:activity:9500/"},
+		{"remote_id":"urn:li:comment:9502","author_name":"Bob","author_url":"/me/profile-views/","body_text":"Hi","permalink":"https://www.linkedin.com/feed/update/urn:li:activity:9500/"},
+		{"remote_id":"urn:li:comment:9503","author_name":"Carol","author_url":"https://www.linkedin.com/in/","body_text":"Hi","permalink":"https://www.linkedin.com/feed/update/urn:li:activity:9500/"},
+		{"remote_id":"urn:li:comment:9504","author_name":"Dan","author_url":"https://www.linkedin.com/in/..","body_text":"Hi","permalink":"https://www.linkedin.com/feed/update/urn:li:activity:9500/"}
+	]`))
+	if err != nil || len(nonProfileDOM) != 4 {
+		t.Fatalf("nonProfileDOM = (%+v, %v)", nonProfileDOM, err)
+	}
+	for i, p := range nonProfileDOM {
+		if p.AuthorURL != "" {
+			t.Errorf("nonProfileDOM[%d].AuthorURL = %q, want empty", i, p.AuthorURL)
+		}
+	}
 }
