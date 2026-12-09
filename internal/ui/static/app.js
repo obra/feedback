@@ -939,10 +939,11 @@
     const noticeEl = $("preview-notice"), feedList = $("preview-feed-list"), renderedEl = $("preview-rendered");
     const copyAtomBtn = $("preview-copy-atom"), copyJsonBtn = $("preview-copy-json");
     const p = new URLSearchParams(window.location.search), initScope = (p.get("scope") || "all").toLowerCase();
+    const initPlat = (p.get("platform") || "").toLowerCase();
     let activeSpec = initScope === "source" && p.get("source_id") ? { scope: "source", source_id: p.get("source_id") }
-      : initScope === "platform" && PLATFORM_KINDS[p.get("platform")] ? { scope: "platform", platform: p.get("platform") }
+      : initScope === "platform" && PLATFORM_KINDS[initPlat] ? { scope: "platform", platform: initPlat }
       : initScope === "status" ? { scope: "status" } : { scope: "all" };
-    let currentPreview = null, currentStatus = null;
+    let currentPreview = null, currentStatus = null, previewSeq = 0, previewAbort = null;
     function specQuery(spec) {
       if (spec.scope === "source") return "?scope=source&source_id=" + encodeURIComponent(spec.source_id);
       if (spec.scope === "platform") return "?scope=platform&platform=" + encodeURIComponent(spec.platform);
@@ -984,7 +985,7 @@
           const capBtn = el("button", "btn btn-sm btn-primary", "Capture now"); capBtn.type = "button";
           capBtn.addEventListener("click", async function () {
             clearNotice(noticeEl); capBtn.disabled = true; capBtn.textContent = "Capturing...";
-            try { const r = await api("/api/sources/" + encodeURIComponent(activeSpec.source_id) + "/capture", { method: "POST" }); showNotice(noticeEl, "Captured " + r.captured_count + " posts.", "ok"); await refreshAll(); }
+            try { const r = await api("/api/sources/" + encodeURIComponent(activeSpec.source_id) + "/capture", { method: "POST" }); showNotice(noticeEl, "Captured " + r.captured_count + " posts.", "ok"); await refreshAll(true); }
             catch (err) { showNotice(noticeEl, err.message, "err"); capBtn.textContent = "Capture now"; capBtn.disabled = false; }
           });
           row.appendChild(capBtn);
@@ -1053,23 +1054,31 @@
       srcs.forEach(function (src) { addBtn(src.title, { scope: "source", source_id: String(src.id) }, String(src.last_item_count || 0) + (src.enabled ? "" : " off"), PLATFORM_NAMES[src.platform] || src.platform); });
       feedList.replaceChildren(frag);
     }
-    async function loadPreview(spec, updateURL) {
-      clearNotice(noticeEl); const qs = specQuery(spec);
+    async function loadPreview(spec, updateURL, preserveNotice) {
+      const seq = ++previewSeq;
+      if (previewAbort) { previewAbort.abort(); previewAbort = null; }
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      previewAbort = controller;
+      if (!preserveNotice) clearNotice(noticeEl);
+      const qs = specQuery(spec);
       if (updateURL) window.history.replaceState(null, "", "/previews" + qs);
       try {
-        const data = await api("/api/preview" + qs + "&limit=25"); currentPreview = data;
+        const data = await api("/api/preview" + qs + "&limit=25", controller ? { signal: controller.signal } : undefined);
+        if (seq !== previewSeq) return;
+        currentPreview = data;
         $("preview-title").textContent = data.title || "Feed Preview";
         $("preview-meta").textContent = (data.total_items || 0) + (data.scope === "status" ? " events" : " items") + (data.subtitle ? " \u00b7 " + data.subtitle : "");
         $("preview-atom").textContent = data.atom_xml || ""; $("preview-json").textContent = data.json_feed || ""; copyAtomBtn.disabled = !data.atom_url; copyJsonBtn.disabled = !data.json_url; renderCards(data);
       } catch (err) {
+        if (seq !== previewSeq || (err && err.name === "AbortError")) return;
         if (err.status === 401) { window.location.href = "/login"; return; }
         currentPreview = null; $("preview-title").textContent = "Preview unavailable"; $("preview-meta").textContent = "";
         $("preview-atom").textContent = ""; $("preview-json").textContent = ""; copyAtomBtn.disabled = true; copyJsonBtn.disabled = true; renderedEl.replaceChildren();
         showNotice(noticeEl, err.message, "err");
       }
     }
-    async function refreshAll() {
-      try { currentStatus = await api("/api/status"); bindGlobalTopbar(currentStatus); renderRail(currentStatus); await loadPreview(activeSpec, false); }
+    async function refreshAll(preserveNotice) {
+      try { currentStatus = await api("/api/status"); bindGlobalTopbar(currentStatus); renderRail(currentStatus); await loadPreview(activeSpec, false, Boolean(preserveNotice)); }
       catch (err) { if (err.status === 401) { window.location.href = "/login"; return; } showNotice(noticeEl, err.message, "err"); }
     }
     document.querySelectorAll("[data-preview-tab]").forEach(function (btn) { btn.addEventListener("click", function () { setTab(btn.dataset.previewTab); }); });
