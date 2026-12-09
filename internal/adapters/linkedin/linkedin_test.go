@@ -701,12 +701,16 @@ func TestLinkedInParseNotificationCards(t *testing.T) {
 		{"remote_id":"urn:li:activity:9002","author_handle":"briane","author_name":"View Brian Elliott’s profile","author_url":"https://www.linkedin.com/in/briane/","body_text":"Post 2","permalink":"https://www.linkedin.com/feed/update/urn:li:activity:9002/"},
 		{"remote_id":"urn:li:activity:9003","author_handle":"bob","author_name":"Photo of Bob Smith","author_url":"https://www.linkedin.com/in/bob/","body_text":"Post 3","permalink":"https://www.linkedin.com/feed/update/urn:li:activity:9003/"},
 		{"remote_id":"urn:li:activity:9004","author_handle":"alice","author_name":"Photo of Alice Engineer’s profile.","author_url":"https://www.linkedin.com/in/alice/","body_text":"Post 4","permalink":"https://www.linkedin.com/feed/update/urn:li:activity:9004/"},
-		{"remote_id":"urn:li:activity:9005","author_handle":"view-inc","author_name":"View Inc.","author_url":"https://www.linkedin.com/company/view-inc/","body_text":"Post 5","permalink":"https://www.linkedin.com/feed/update/urn:li:activity:9005/"}
+		{"remote_id":"urn:li:activity:9005","author_handle":"view-inc","author_name":"View Inc.","author_url":"https://www.linkedin.com/company/view-inc/","body_text":"Post 5","permalink":"https://www.linkedin.com/feed/update/urn:li:activity:9005/"},
+		{"remote_id":"urn:li:activity:9006","author_handle":"view-inc","author_name":"Photo of View Inc.’s profile.","author_url":"https://example.com/in/not-linkedin","body_text":"Post 6","permalink":"https://www.linkedin.com/feed/update/urn:li:activity:9006/"}
 	]`))
-	if err != nil || len(domCleanPosts) != 5 {
+	if err != nil || len(domCleanPosts) != 6 {
 		t.Fatalf("ParseDOMFallback author cleaning = (%+v, %v)", domCleanPosts, err)
 	}
-	wantNames := []string{"Bekah Hawrot Weigel", "Brian Elliott", "Bob Smith", "Alice Engineer", "View Inc."}
+	wantNames := []string{"Bekah Hawrot Weigel", "Brian Elliott", "Bob Smith", "Alice Engineer", "View Inc.", "View Inc."}
+	if domCleanPosts[5].AuthorURL != "" {
+		t.Errorf("domCleanPosts[5].AuthorURL = %q, want empty for non-LinkedIn host", domCleanPosts[5].AuthorURL)
+	}
 	for i, want := range wantNames {
 		if domCleanPosts[i].AuthorName != want {
 			t.Errorf("domCleanPosts[%d].AuthorName = %q, want %q", i, domCleanPosts[i].AuthorName, want)
@@ -889,6 +893,76 @@ func TestLinkedInNotificationNoiseAndBellFiltering(t *testing.T) {
 				"contentPrimaryText": [{"text": "Great team effort."}],
 				"headerImage": {"accessibilityText": "View Frank’s profile", "actionTarget": "/in/frank-dev/"},
 				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3AugcPost%3A1012/?highlightedUpdateType=TAGGED_YOU"}
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:react-to-comment",
+				"publishedAt": 1765240800000,
+				"headline": {"text": "Alice reacted to your comment"},
+				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3Aactivity%3A1013/?commentUrn=urn%3Ali%3Acomment%3A%28activity%3A1013%2C777%29&highlightedUpdateType=REACTED_TO_YOUR_COMMENT"}
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:like-comment-hl",
+				"publishedAt": 1765240801000,
+				"headline": {"text": "Alice liked your comment"},
+				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3Aactivity%3A1014/?commentUrn=urn%3Ali%3Acomment%3A%28activity%3A1014%2C778%29"}
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:react-mentioned-hl",
+				"publishedAt": 1765240802000,
+				"headline": {"text": "Bekah reacted to a post that mentioned you"},
+				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3Aactivity%3A1015/"}
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:LOVED_YOUR_POST:1",
+				"publishedAt": 1765240803000,
+				"headline": {"text": "Someone loved your update"},
+				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3Aactivity%3A1016/"}
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:SUPPORTED_YOUR_POST:1",
+				"publishedAt": 1765240804000,
+				"headline": {"text": "Someone supported your update"},
+				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3Aactivity%3A1017/"}
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:FOUND_INSIGHTFUL_POST:1",
+				"publishedAt": 1765240805000,
+				"headline": {"text": "Someone found your update insightful"},
+				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3Aactivity%3A1018/"}
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:CURIOUS_POST:1",
+				"publishedAt": 1765240806000,
+				"headline": {"text": "Someone reacted"},
+				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3Aactivity%3A1019/"}
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:hl-insightful",
+				"publishedAt": 1765240807000,
+				"headline": {"text": "Bob found your post insightful"},
+				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3Aactivity%3A1020/"}
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:hl-1k-views",
+				"publishedAt": 1765240808000,
+				"headline": {"text": "Your post reached 1,000+ views"},
+				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3Aactivity%3A1021/"}
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:hl-1-view",
+				"publishedAt": 1765240809000,
+				"headline": {"text": "Your post reached 1 view"},
+				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3Aactivity%3A1022/"}
 			}
 		]
 	}`)
@@ -923,6 +997,7 @@ func TestLinkedInNotificationNoiseAndBellFiltering(t *testing.T) {
 	bellURLs := []string{
 		"https://www.linkedin.com/voyager/api/voyagerIdentityDashNotificationCards?decorationId=com.linkedin.voyager.dash.deco.identity.notifications.CardsCollection-58&count=10&q=filterVanityName",
 		"https://www.linkedin.com/voyager/api/voyagerIdentityDashNotificationCards?decorationId=test&count=10&q=filterVanityName&filterVanityName=all",
+		"https://www.linkedin.com/voyager/api/voyagerNotificationsDash?decorationId=test&count=10&q=filterVanityName",
 	}
 	for _, bellURL := range bellURLs {
 		bellRes, err := a.ParseResponse(mentionsSrc, bellURL, payload)
@@ -959,6 +1034,46 @@ func TestLinkedInNotificationNoiseAndBellFiltering(t *testing.T) {
 	}
 	if len(bellIncludedRes.Posts) != 0 {
 		t.Fatalf("NotificationFilter vanityName=all returned %d posts, want 0", len(bellIncludedRes.Posts))
+	}
+
+	// Explicit non-"all" filterVanityName query param is trusted even if included[] lists "all" filter metadata.
+	explicitRes, err := a.ParseResponse(mentionsSrc, "https://www.linkedin.com/voyager/api/voyagerIdentityDashNotificationCards?q=filterVanityName&filterVanityName=mentions_all", withAllFilter)
+	if err != nil {
+		t.Fatalf("ParseResponse(explicit filterVanityName=mentions_all) error: %v", err)
+	}
+	if len(explicitRes.Posts) != 1 || explicitRes.Posts[0].RemoteID != "urn:li:fsd_notificationCard:mention-bell" {
+		t.Fatalf("explicit filterVanityName=mentions_all posts = %+v, want 1 mention card", explicitRes.Posts)
+	}
+
+	// Multiple NotificationFilter tabs in included[] (both "all" and "mentions_all") should still parse.
+	withMultiFilter := []byte(`{
+		"data": {"paging": {"count": 10}},
+		"included": [
+			{
+				"$type": "com.linkedin.voyager.dash.notifications.NotificationFilter",
+				"entityUrn": "urn:li:fsd_notificationFilter:all",
+				"vanityName": "all"
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.notifications.NotificationFilter",
+				"entityUrn": "urn:li:fsd_notificationFilter:mentions",
+				"vanityName": "mentions_all"
+			},
+			{
+				"$type": "com.linkedin.voyager.dash.identity.notifications.Card",
+				"entityUrn": "urn:li:fsd_notificationCard:mention-multi",
+				"publishedAt": 1765240400000,
+				"headline": {"text": "Dan mentioned you in a post"},
+				"cardAction": {"actionTarget": "/feed/update/urn%3Ali%3AugcPost%3A1005/?highlightedUpdateType=MENTIONED_YOU_IN_THIS"}
+			}
+		]
+	}`)
+	multiFilterRes, err := a.ParseResponse(mentionsSrc, "https://www.linkedin.com/voyager/api/voyagerIdentityDashNotificationCards?decorationId=test", withMultiFilter)
+	if err != nil {
+		t.Fatalf("ParseResponse(multi filter) error: %v", err)
+	}
+	if len(multiFilterRes.Posts) != 1 {
+		t.Fatalf("multi NotificationFilter returned %d posts, want 1", len(multiFilterRes.Posts))
 	}
 
 	// KindReplies also skips Voyager notification cards so ?filter=my_posts_comments SDUI DOM runs.
@@ -1055,5 +1170,288 @@ func TestLinkedInNotificationsAndCommentsDOMFallback(t *testing.T) {
 	}
 	if m.PublishedAt.IsZero() {
 		t.Errorf("m.PublishedAt is zero")
+	}
+}
+
+func runDOMFallbackInNode(t *testing.T, jsCode string, treeJSON string) string {
+	t.Helper()
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node not installed")
+	}
+	harness := `
+const tree = JSON.parse(process.argv[1]);
+const script = process.argv[2];
+function resolveUrl(val) {
+  if (!val) return "";
+  try { return new URL(val, "https://www.linkedin.com").href; } catch (_e) { return val; }
+}
+function matchOne(el, sel) {
+  sel = sel.trim();
+  if (!sel) return false;
+  const mTag = sel.match(/^([a-zA-Z0-9*_-]+)/);
+  let rest = sel;
+  if (mTag) {
+    if (mTag[1] !== "*" && (el.tagName || "").toUpperCase() !== mTag[1].toUpperCase()) return false;
+    rest = sel.slice(mTag[0].length);
+  }
+  const attrRe = /\[([a-zA-Z0-9_-]+)(?:([*^$]?=)"([^"]*)")?\]/g;
+  let m;
+  let consumed = 0;
+  while ((m = attrRe.exec(rest)) !== null) {
+    consumed += m[0].length;
+    const attr = m[1];
+    const op = m[2] || "";
+    const want = m[3] || "";
+    const rawVal = el.getAttribute(attr);
+    if (!op) {
+      if (rawVal === null) return false;
+    } else {
+      const v = rawVal === null ? "" : String(rawVal);
+      if (op === "=" && v !== want) return false;
+      if (op === "*=" && !v.includes(want)) return false;
+      if (op === "^=" && !v.startsWith(want)) return false;
+      if (op === "$=" && !v.endsWith(want)) return false;
+    }
+  }
+  return consumed === rest.length;
+}
+function matchesSelector(el, selector) {
+  return selector.split(",").some((part) => {
+    const tokens = part.trim().split(/\s+/).filter(Boolean);
+    if (tokens.length === 0) return false;
+    if (!matchOne(el, tokens[tokens.length - 1])) return false;
+    let cur = el.parentElement;
+    for (let i = tokens.length - 2; i >= 0; i--) {
+      while (cur && !matchOne(cur, tokens[i])) cur = cur.parentElement;
+      if (!cur) return false;
+      cur = cur.parentElement;
+    }
+    return true;
+  });
+}
+function hydrate(spec, parent) {
+  const attrs = Object.assign({}, spec.attrs || {});
+  const el = {
+    tagName: (spec.tag || "DIV").toUpperCase(),
+    parentElement: parent || null,
+    children: [],
+    naturalWidth: spec.naturalWidth || 0,
+    _text: spec.text || "",
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(attrs, k) ? String(attrs[k]) : null; },
+    get href() { return Object.prototype.hasOwnProperty.call(attrs, "href") ? resolveUrl(attrs.href) : ""; },
+    get src() { return Object.prototype.hasOwnProperty.call(attrs, "src") ? resolveUrl(attrs.src) : ""; },
+    get innerText() {
+      if (this.children.length === 0) return this._text;
+      return [this._text].concat(this.children.map((c) => c.innerText)).filter(Boolean).join(" ").trim();
+    },
+    get textContent() { return this.innerText; },
+    contains(other) {
+      if (other === this) return true;
+      return this.children.some((c) => c.contains(other));
+    },
+    querySelectorAll(sel) {
+      const res = [];
+      function walk(node) {
+        for (const ch of node.children) {
+          if (matchesSelector(ch, sel)) res.push(ch);
+          walk(ch);
+        }
+      }
+      walk(this);
+      return res;
+    },
+    querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+    closest(sel) {
+      let cur = this;
+      while (cur) {
+        if (matchesSelector(cur, sel)) return cur;
+        cur = cur.parentElement;
+      }
+      return null;
+    }
+  };
+  for (const ch of spec.children || []) {
+    el.children.push(hydrate(ch, el));
+  }
+  return el;
+}
+const docEl = hydrate(tree, null);
+const bodyEl = docEl.querySelector("body") || docEl;
+globalThis.document = {
+  documentElement: docEl,
+  body: bodyEl,
+  querySelectorAll(sel) { return docEl.querySelectorAll(sel); },
+  querySelector(sel) { return docEl.querySelector(sel); }
+};
+const fn = new Function("return (" + script + ")");
+process.stdout.write(String(fn()));
+`
+	cmd := exec.Command("node", "-e", harness, treeJSON, jsCode)
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("node DOM execution failed: %v\noutput:\n%s", err, string(out))
+	}
+	return string(out)
+}
+
+func TestLinkedInDOMFallbackNodeExecution(t *testing.T) {
+	a := linkedin.New()
+
+	// 1. Multi-anchor card, reaction-to-comment with commentUrn, external/login actor URL guards, bulleted timestamp.
+	repliesTree := `{
+		"tag": "html", "children": [{"tag": "body", "children": [{"tag": "main", "children": [{"tag": "div", "children": [
+			{
+				"tag": "div", "children": [
+					{"tag": "a", "attrs": {"href": "https://example.com/in/bad-actor"}, "text": "Wrong External"},
+					{"tag": "a", "attrs": {"href": "https://www.linkedin.com/login?next=/in/wrong-login"}, "text": "Login Redirect"},
+					{"tag": "a", "attrs": {"href": "/in/han-yuan/?miniProfileUrn=1", "aria-label": "View profile"}, "children": [
+						{"tag": "img", "attrs": {"src": "https://media.licdn.com/dms/image/profile-displayphoto-shrink_100_100/han.jpg", "alt": "View profile"}}
+					]},
+					{"tag": "div", "children": [
+						{"tag": "a", "attrs": {"href": "/feed/update/urn:li:activity:7534406945986969600/?commentUrn=urn%3Ali%3Acomment%3A%28activity%3A7534406945986969600%2C9001%29"}, "children": [
+							{"tag": "p", "text": "Post snippet link only"}
+						]},
+						{"tag": "a", "attrs": {"href": "/feed/update/urn:li:activity:7534406945986969600/?commentUrn=urn%3Ali%3Acomment%3A%28activity%3A7534406945986969600%2C9001%29&highlightedUpdateType=COMMENTED_ON_YOUR_UPDATE"}, "children": [
+							{"tag": "p", "children": [{"tag": "strong", "text": "Han-Shen (Han) Yuan"}, {"tag": "span", "text": "commented on your post"}]},
+							{"tag": "p", "text": "Really helpful breakdown."},
+							{"tag": "p", "text": "12 reactions · 4 comments"}
+						]},
+						{"tag": "span", "text": "• 4d •"}
+					]}
+				]
+			},
+			{
+				"tag": "div", "children": [
+					{"tag": "a", "attrs": {"href": "/in/alice/"}, "text": "Alice"},
+					{"tag": "a", "attrs": {"href": "/feed/update/urn:li:activity:7534406945986969600/?commentUrn=urn%3Ali%3Acomment%3A%28activity%3A7534406945986969600%2C9002%29&highlightedUpdateType=REACTED_TO_YOUR_COMMENT"}, "children": [
+						{"tag": "p", "children": [{"tag": "strong", "text": "Alice"}, {"tag": "span", "text": "reacted to your comment"}]}
+					]},
+					{"tag": "p", "text": "1h"}
+				]
+			}
+		]}]}]}]
+	}`
+	rawReplies := runDOMFallbackInNode(t, a.DOMFallbackJS(model.Source{Kind: model.KindReplies}), repliesTree)
+	replyPosts, err := a.ParseDOMFallback(model.Source{Kind: model.KindReplies}, []byte(rawReplies))
+	if err != nil {
+		t.Fatalf("ParseDOMFallback(node replies) error: %v\nraw=%s", err, rawReplies)
+	}
+	if len(replyPosts) != 1 {
+		t.Fatalf("node replies len = %d, want 1 (multi-anchor deduped, reaction-to-comment filtered): %+v\nraw=%s", len(replyPosts), replyPosts, rawReplies)
+	}
+	rp := replyPosts[0]
+	if rp.RemoteID != "urn:li:comment:(activity:7534406945986969600,9001)" {
+		t.Errorf("rp.RemoteID = %q", rp.RemoteID)
+	}
+	if rp.AuthorHandle != "han-yuan" || rp.AuthorName != "Han-Shen (Han) Yuan" || rp.AuthorURL != "https://www.linkedin.com/in/han-yuan/" {
+		t.Errorf("rp author = (%q, %q, %q)", rp.AuthorHandle, rp.AuthorName, rp.AuthorURL)
+	}
+	if rp.AuthorAvatarURL != "https://media.licdn.com/dms/image/profile-displayphoto-shrink_100_100/han.jpg" {
+		t.Errorf("rp avatar = %q", rp.AuthorAvatarURL)
+	}
+	if !strings.Contains(rp.BodyText, "Really helpful breakdown.") || strings.Contains(rp.BodyText, "12 reactions") || strings.Contains(rp.BodyText, "4d") {
+		t.Errorf("rp.BodyText = %q", rp.BodyText)
+	}
+	if !rp.IsReply || rp.InReplyToID != "urn:li:activity:7534406945986969600" || rp.PublishedAt.IsZero() {
+		t.Errorf("rp reply/time = (isReply=%v, inReplyTo=%q, pub=%v)", rp.IsReply, rp.InReplyToID, rp.PublishedAt)
+	}
+
+	// 2. Single-card page without /in/ link still extracts cleanly using outermost non-MAIN fallback.
+	singleCardTree := `{
+		"tag": "html", "children": [{"tag": "body", "children": [{"tag": "main", "children": [{"tag": "div", "children": [
+			{"tag": "div", "children": [
+				{"tag": "a", "attrs": {"href": "/feed/update/urn:li:activity:8888888/?commentUrn=urn%3Ali%3Acomment%3A%28activity%3A8888888%2C55%29"}, "children": [
+					{"tag": "p", "children": [{"tag": "strong", "text": "Solo Commenter"}, {"tag": "span", "text": "commented on your post"}]}
+				]}
+			]},
+			{"tag": "p", "text": "Single card body outside inner wrapper"},
+			{"tag": "p", "text": "2d"}
+		]}]}]}]
+	}`
+	rawSingle := runDOMFallbackInNode(t, a.DOMFallbackJS(model.Source{Kind: model.KindReplies}), singleCardTree)
+	singlePosts, err := a.ParseDOMFallback(model.Source{Kind: model.KindReplies}, []byte(rawSingle))
+	if err != nil || len(singlePosts) != 1 {
+		t.Fatalf("node single card = (%+v, %v)\nraw=%s", singlePosts, err, rawSingle)
+	}
+	if !strings.Contains(singlePosts[0].BodyText, "Single card body outside inner wrapper") || singlePosts[0].PublishedAt.IsZero() {
+		t.Errorf("single card missing outer wrapper body/timestamp: %+v", singlePosts[0])
+	}
+
+	// 3. Mentions: filters "Bekah reacted to a post that mentioned you", keeps distinct mentions on same post, extracts /safety/go without trailing slash.
+	mentionsTree := `{
+		"tag": "html", "children": [{"tag": "body", "children": [{"tag": "main", "children": [{"tag": "div", "children": [
+			{"tag": "article", "children": [
+				{"tag": "a", "attrs": {"href": "/in/bekah/"}, "text": "Bekah"},
+				{"tag": "a", "attrs": {"href": "/feed/update/urn:li:activity:9100/?highlightedUpdateUrn=urn%3Ali%3Aactivity%3A9100"}, "children": [
+					{"tag": "p", "text": "Bekah reacted to a post that mentioned you"}
+				]},
+				{"tag": "p", "text": "3h"}
+			]},
+			{"tag": "article", "children": [
+				{"tag": "a", "attrs": {"href": "/in/dan-one/"}, "children": [
+					{"tag": "img", "attrs": {"src": "https://media.licdn.com/dms/image/profile-displayphoto-1/dan.jpg", "alt": "Photo of Dan One"}}
+				]},
+				{"tag": "a", "attrs": {"href": "/feed/update/urn:li:ugcPost:9200/?highlightedUpdateUrn=urn%3Ali%3AugcPost%3A9200&highlightedUpdateType=MENTIONED_YOU_IN_THIS"}, "children": [
+					{"tag": "p", "text": "Dan One mentioned you in a post"},
+					{"tag": "a", "attrs": {"href": "https://www.linkedin.com/safety/go?url=https%3A%2F%2Fexample.org%2Fno-slash"}, "text": "link"}
+				]},
+				{"tag": "p", "text": "1d"}
+			]},
+			{"tag": "article", "children": [
+				{"tag": "a", "attrs": {"href": "/in/erin-two/"}, "children": [
+					{"tag": "img", "attrs": {"src": "https://media.licdn.com/dms/image/profile-displayphoto-2/erin.jpg", "alt": "View profile"}}
+				]},
+				{"tag": "a", "attrs": {"href": "/feed/update/urn:li:ugcPost:9200/?highlightedUpdateUrn=urn%3Ali%3AugcPost%3A9200&highlightedUpdateType=MENTIONED_YOU_IN_THIS"}, "children": [
+					{"tag": "p", "text": "Erin Two mentioned you in a post"}
+				]},
+				{"tag": "strong", "text": "Erin Two CardStrong"},
+				{"tag": "p", "text": "2d"}
+			]}
+		]}]}]}]
+	}`
+	rawMentions := runDOMFallbackInNode(t, a.DOMFallbackJS(model.Source{Kind: model.KindMentions}), mentionsTree)
+	mentionPosts, err := a.ParseDOMFallback(model.Source{Kind: model.KindMentions}, []byte(rawMentions))
+	if err != nil {
+		t.Fatalf("ParseDOMFallback(node mentions) error: %v\nraw=%s", err, rawMentions)
+	}
+	if len(mentionPosts) != 2 {
+		t.Fatalf("node mentions len = %d, want 2 (filtered Bekah reaction, kept Dan & Erin without collision): %+v\nraw=%s", len(mentionPosts), mentionPosts, rawMentions)
+	}
+	if mentionPosts[0].RemoteID == mentionPosts[1].RemoteID {
+		t.Errorf("expected distinct RemoteIDs for Dan & Erin mentions on same ugcPost, both got %q", mentionPosts[0].RemoteID)
+	}
+	if len(mentionPosts[0].OutboundURLs) != 1 || mentionPosts[0].OutboundURLs[0].ResolvedURL != "https://example.org/no-slash" {
+		t.Errorf("mentionPosts[0].OutboundURLs = %+v, want unwrapped /safety/go?url=... without trailing slash", mentionPosts[0].OutboundURLs)
+	}
+	if mentionPosts[0].AuthorName != "Dan One" {
+		t.Errorf("mentionPosts[0].AuthorName = %q, want Dan One from img[alt]", mentionPosts[0].AuthorName)
+	}
+	if mentionPosts[1].AuthorName != "Erin Two CardStrong" {
+		t.Errorf("mentionPosts[1].AuthorName = %q, want Erin Two CardStrong ignoring View profile alt", mentionPosts[1].AuthorName)
+	}
+
+	// 4. Feed DOMFallbackJS also rejects external /in/ URLs and /login?next=/in/ redirects for author_url/author_handle.
+	feedTree := `{
+		"tag": "html", "children": [{"tag": "body", "children": [{"tag": "main", "children": [
+			{"tag": "div", "attrs": {"role": "listitem", "componentkey": "update-card-1"}, "children": [
+				{"tag": "a", "attrs": {"href": "https://example.com/in/external-user"}, "text": "External"},
+				{"tag": "a", "attrs": {"href": "https://www.linkedin.com/login?next=/in/alice"}, "text": "Sign in"},
+				{"tag": "a", "attrs": {"href": "/in/real-author/"}, "text": "Real Author"},
+				{"tag": "a", "attrs": {"href": "/feed/update/urn:li:activity:7999999/"}, "text": "view"},
+				{"tag": "div", "attrs": {"data-testid": "expandable-text-box"}, "text": "Feed post body text"}
+			]}
+		]}]}]
+	}`
+	rawFeed := runDOMFallbackInNode(t, a.DOMFallbackJS(model.Source{Kind: model.KindFollowing}), feedTree)
+	feedPosts, err := a.ParseDOMFallback(model.Source{Kind: model.KindFollowing}, []byte(rawFeed))
+	if err != nil || len(feedPosts) != 1 {
+		t.Fatalf("node feed DOM = (%+v, %v)\nraw=%s", feedPosts, err, rawFeed)
+	}
+	if feedPosts[0].AuthorURL != "https://www.linkedin.com/in/real-author/" || feedPosts[0].AuthorHandle != "real-author" {
+		t.Errorf("feed author = (%q, %q), want real-author", feedPosts[0].AuthorURL, feedPosts[0].AuthorHandle)
+	}
+	// Also verify node harness checks innerText of multi-anchor card correctly when a comment anchor wraps <strong> + text.
+	if !strings.Contains(rp.BodyText, "Han-Shen (Han) Yuan") {
+		t.Errorf("rp.BodyText missing commenter name: %q", rp.BodyText)
 	}
 }

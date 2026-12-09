@@ -20,13 +20,13 @@ import (
 const loginURL = "https://www.linkedin.com/login"
 
 var (
-	validSlugRe                 = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
-	activityURNRe               = regexp.MustCompile(`urn:li:(?:activity|ugcPost|share):[0-9]+`)
-	textURLRe                   = regexp.MustCompile(`https?://[^\s<>"'\]]+`)
-	relTimeRe                   = regexp.MustCompile(`(?i)\b(\d+)\s*(yr|mo|s|m|h|d|w)\b`)
-	notifNoiseHeadlineRe        = regexp.MustCompile(`(?i)\b(?:reacted to|liked your|celebrated your|loved your|supported your|viewed your profile|impressions?)\b|\breached\b.*\bviews?\b`)
-	notifCommentReplyHeadlineRe = regexp.MustCompile(`(?i)\b(?:commented|replied)\b`)
-	notifMentionHeadlineRe      = regexp.MustCompile(`(?i)\b(?:mentioned|tagged)\s+you\b`)
+	validSlugRe                  = regexp.MustCompile(`^[A-Za-z0-9._-]{1,100}$`)
+	activityURNRe                = regexp.MustCompile(`urn:li:(?:activity|ugcPost|share):[0-9]+`)
+	textURLRe                    = regexp.MustCompile(`https?://[^\s<>"'\]]+`)
+	relTimeRe                    = regexp.MustCompile(`(?i)\b(\d+)\s*(yr|mo|s|m|h|d|w)\b`)
+	notifNoiseHeadlineRe         = regexp.MustCompile(`(?i)\b(?:reacted to|liked your|celebrated your|loved your|supported your|viewed your profile|impressions?)\b|\bfound (?:your|this)\b.*\binsightful\b|\breached\b.*\bviews?\b`)
+	notifExplicitCommentActionRe = regexp.MustCompile(`(?i)\b(?:commented on|replied to)\b`)
+	notifCommentReplyHeadlineRe  = regexp.MustCompile(`(?i)\b(?:commented|replied)\b`)
 )
 
 // Adapter implements adapters.Adapter for LinkedIn.
@@ -351,12 +351,25 @@ func (a *Adapter) DOMFallbackJS(src model.Source) string {
     }
     const legacyTextEl = el.querySelector('.update-components-text, .feed-shared-update-v2__description');
     const bodyText = sduiTextEl ? (sduiTextEl.textContent || "").trim() : (legacyTextEl ? (legacyTextEl.innerText || "").trim() : "");
-    const actorLinks = Array.from(el.querySelectorAll('a[href*="/in/"], a[href*="/company/"]')).filter((a) => !sduiTextEl || !sduiTextEl.contains(a));
+    function parseValidActor(a) {
+      const rawActor = a.getAttribute("href") || a.href || "";
+      if (!rawActor) return null;
+      try {
+        const au = new URL(rawActor, "https://www.linkedin.com");
+        const ah = au.hostname.toLowerCase();
+        const isLI = ah === "linkedin.com" || ah.endsWith(".linkedin.com");
+        const pm = au.pathname.match(/^\/(?:in|company)\/([^/?#]+)/);
+        if ((au.protocol === "http:" || au.protocol === "https:") && isLI && pm) {
+          return { el: a, url: au.origin + au.pathname, handle: pm[1] };
+        }
+      } catch (_e) {}
+      return null;
+    }
+    const actorLinks = Array.from(el.querySelectorAll('a[href*="/in/"], a[href*="/company/"]')).filter((a) => (!sduiTextEl || !sduiTextEl.contains(a)) && parseValidActor(a));
     const actorLink = actorLinks[0] || null;
-    const authorURL = actorLink ? actorLink.href.split("?")[0] : "";
-    let authorHandle = "";
-    const hm = authorURL.match(/\/(?:in|company)\/([^/?#]+)/);
-    if (hm) authorHandle = hm[1];
+    const actorParsed = actorLink ? parseValidActor(actorLink) : null;
+    const authorURL = actorParsed ? actorParsed.url : "";
+    const authorHandle = actorParsed ? actorParsed.handle : "";
     const actorNameEl = el.querySelector('.update-components-actor__name span[aria-hidden="true"], .feed-shared-actor__name');
     let authorName = actorNameEl ? (actorNameEl.innerText || "").trim() : "";
     if (!authorName) {
@@ -398,7 +411,7 @@ func (a *Adapter) DOMFallbackJS(src model.Source) string {
       seenOut.add(key);
       outbound.push({ raw_url: rawUrl, resolved_url: resUrl });
     }
-    for (const a of el.querySelectorAll('a[href*="/safety/go/"], a[href^="http"]')) {
+    for (const a of el.querySelectorAll('a[href*="/safety/go/"], a[href*="/safety/go?"], a[href^="http"]')) {
       const rawHref = a.href || a.getAttribute("href") || "";
       if (!rawHref) continue;
       try {
@@ -468,13 +481,22 @@ func notificationsDOMFallbackJS(commentsOnly bool) string {
 	return "(() => {\n  const commentsOnly = " + strconv.FormatBool(commentsOnly) + ";\n" + `  const anchorSel = 'a[href*="/feed/update/"], a[href*="highlightedUpdateUrn"]';
   const anchors = document.querySelectorAll(anchorSel);
   const out = [];
-  const seenContainers = new Set();
   const seenKeys = new Set();
   const urnRe = /urn:li:(?:activity|ugcPost|share):[0-9]+/;
-  const relOnlyRe = /^\d+\s*(?:yr|mo|s|m|h|d|w)$/i;
+  const relRe = /(?:^|[\s\u2022\u00b7|])(\d+\s*(?:yr|mo|s|m|h|d|w))(?=$|[\s\u2022\u00b7|])/i;
+  const relStandAloneRe = /^[\s\u2022\u00b7|]*(\d+\s*(?:yr|mo|s|m|h|d|w))(?:\s*[\u2022\u00b7|]\s*edited)?[\s\u2022\u00b7|]*$/i;
   const countsRe = /^\d[\d,]*\s+(?:reactions?|likes?|comments?|reposts?)(?:\s*[\u00b7\u2022|]\s*\d[\d,]*\s+(?:reactions?|likes?|comments?|reposts?))*$/i;
-  const noiseTypeRe = /^(REACTED_TO_|LIKED_|CELEBRATED_|VIEWED_|IMPRESSION|FOLLOWED_|CONNECTED_|JOB_|BIRTHDAY_|WORK_ANNIVERSARY_)/i;
-  const noiseHeadlineRe = /reacted to|liked your|celebrated your|loved your|supported your|reached\s+[\d,.kmb]+\s+views|impressions|viewed your profile/i;
+  const noiseTypeRe = /^(REACTED_TO_|LIKED_|CELEBRATED_|LOVED_|SUPPORTED_|FOUND_INSIGHTFUL_|CURIOUS_|VIEWED_|IMPRESSION|FOLLOWED_|CONNECTED_|JOB_|BIRTHDAY_|WORK_ANNIVERSARY_)/i;
+  const noiseHeadlineRe = /\b(?:reacted to|liked your|celebrated your|loved your|supported your|viewed your profile|impressions?)\b|\bfound (?:your|this)\b.*\binsightful\b|\breached\b.*\bviews?\b/i;
+
+  function hashText(str) {
+    let h = 2166136261;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return (h >>> 0).toString(16);
+  }
 
   function safeDecode(s) {
     if (!s) return "";
@@ -487,37 +509,27 @@ func notificationsDOMFallbackJS(commentsOnly bool) string {
 
   function cleanAuthorName(raw) {
     if (!raw) return "";
-    let s = raw.trim().replace(/^Photo\s+of\s+/i, "").trim();
-    const m = s.match(/^(?:View\s+)?(.+?)(?:[\u2019']s?\s+profile\.?)$/i);
-    if (m && m[1]) return m[1].trim();
-    return s.split("\n")[0].replace(/\s*[\u2022\u00b7].*$/, "").trim();
-  }
-
-  function findCardContainer(anchor) {
-    let cur = anchor;
-    let fallback = null;
-    while (cur) {
-      const tag = (cur.tagName || "").toUpperCase();
-      if (tag === "MAIN" || tag === "BODY" || tag === "HTML") break;
-      if (!fallback &&
-          cur.querySelector('a[href*="/in/"], a[href*="/company/"]') &&
-          cur.querySelector("p") &&
-          ((cur.innerText || cur.textContent || "").trim().length < 5000)) {
-        fallback = cur;
-      }
-      const parent = cur.parentElement;
-      if (!parent) break;
-      if (cur !== anchor && cur.tagName !== "A" && parent.querySelectorAll(anchorSel).length > 1) {
-        return cur;
-      }
-      cur = parent;
+    const line = String(raw).trim().split("\n")[0].replace(/\s*[\u2022\u00b7].*$/, "").trim();
+    const hadPhoto = /^Photo\s+of\s+/i.test(line);
+    let s = line.replace(/^Photo\s+of\s+/i, "").trim();
+    const profRe = /[\u2019']s?\s+profile\.?$/i;
+    let strippedProfile = false;
+    if (profRe.test(s)) {
+      s = s.replace(profRe, "").trim();
+      strippedProfile = true;
     }
-    return fallback;
+    if (!hadPhoto && strippedProfile) {
+      s = s.replace(/^View\s+/i, "").trim();
+    }
+    if (/^(?:view\s+profile|profile\s+photo|photo|avatar|profile)$/i.test(s)) {
+      return "";
+    }
+    return s;
   }
 
-  for (const a of anchors) {
+  function parseAnchorInfo(a) {
     const rawHref = a.getAttribute("href") || a.href || "";
-    if (!rawHref) continue;
+    if (!rawHref) return null;
     let u = null;
     let permalink = "";
     try {
@@ -527,17 +539,11 @@ func notificationsDOMFallbackJS(commentsOnly bool) string {
         permalink = u.href;
       }
     } catch (_e) {}
-    if (!permalink || !u) continue;
-
-    const card = findCardContainer(a);
-    if (!card || seenContainers.has(card)) continue;
-    seenContainers.add(card);
-
+    if (!permalink || !u) return null;
     const commentUrn = safeDecode(u.searchParams.get("commentUrn") || "");
     const dashCommentUrn = safeDecode(u.searchParams.get("dashCommentUrn") || "");
     const highlightedUpdateUrn = safeDecode(u.searchParams.get("highlightedUpdateUrn") || "");
     const highlightedUpdateType = (u.searchParams.get("highlightedUpdateType") || "").trim();
-
     let decodedHref = permalink;
     try { decodedHref = decodeURIComponent(permalink); } catch (_e) {}
     const urnMatch = (highlightedUpdateUrn && highlightedUpdateUrn.match(urnRe)) || decodedHref.match(urnRe);
@@ -546,8 +552,77 @@ func notificationsDOMFallbackJS(commentsOnly bool) string {
       const cm = (commentUrn || dashCommentUrn).match(/(activity|ugcPost|share):([0-9]+)/);
       if (cm) urn = "urn:li:" + cm[1] + ":" + cm[2];
     }
+    const identity = commentUrn || dashCommentUrn || highlightedUpdateUrn || urn || (u.origin + u.pathname);
+    return {
+      permalink,
+      commentUrn,
+      dashCommentUrn,
+      highlightedUpdateUrn,
+      highlightedUpdateType,
+      urn,
+      identity
+    };
+  }
 
-    if (!commentUrn && !dashCommentUrn && noiseTypeRe.test(highlightedUpdateType)) {
+  function anchorIdentity(a) {
+    const info = parseAnchorInfo(a);
+    return info ? info.identity : "";
+  }
+
+  function distinctIdentities(root) {
+    const ids = new Set();
+    for (const node of root.querySelectorAll(anchorSel)) {
+      const id = anchorIdentity(node);
+      if (id) ids.add(id);
+    }
+    return ids.size;
+  }
+
+  function findCardContainer(anchor) {
+    const closestCard = typeof anchor.closest === "function" ? anchor.closest('[role="listitem"], article, li') : null;
+    if (closestCard) {
+      const cTag = (closestCard.tagName || "").toUpperCase();
+      if (cTag !== "MAIN" && cTag !== "BODY" && cTag !== "HTML" && closestCard.querySelector("p") && distinctIdentities(closestCard) <= 1) {
+        return closestCard;
+      }
+    }
+    let cur = anchor;
+    let fallback = null;
+    while (cur) {
+      const tag = (cur.tagName || "").toUpperCase();
+      if (tag === "MAIN" || tag === "BODY" || tag === "HTML") break;
+      if (cur.querySelector("p") && ((cur.innerText || cur.textContent || "").trim().length < 5000)) {
+        fallback = cur;
+      }
+      const parent = cur.parentElement;
+      if (!parent) break;
+      if (cur !== anchor && cur.tagName !== "A" && cur.querySelector("p") && distinctIdentities(parent) >= 2) {
+        return cur;
+      }
+      cur = parent;
+    }
+    return fallback;
+  }
+
+  const cardGroups = new Map();
+  for (const a of anchors) {
+    const info = parseAnchorInfo(a);
+    if (!info) continue;
+    const card = findCardContainer(a);
+    if (!card) continue;
+    const score = (info.commentUrn || info.dashCommentUrn ? 4 : 0) + (info.highlightedUpdateType ? 2 : 0);
+    const txtLen = ((a.innerText || a.textContent || "").trim()).length;
+    const existing = cardGroups.get(card);
+    if (!existing || score > existing.score || (score === existing.score && txtLen > existing.txtLen)) {
+      cardGroups.set(card, { anchor: a, info, score, txtLen });
+    }
+  }
+
+  for (const [card, entry] of cardGroups.entries()) {
+    const a = entry.anchor;
+    const { permalink, commentUrn, dashCommentUrn, highlightedUpdateType, urn } = entry.info;
+
+    if (noiseTypeRe.test(highlightedUpdateType)) {
       continue;
     }
 
@@ -557,8 +632,9 @@ func notificationsDOMFallbackJS(commentsOnly bool) string {
     for (const p of card.querySelectorAll("p")) {
       const txt = (p.innerText || p.textContent || "").trim();
       if (!txt) continue;
-      if (relOnlyRe.test(txt)) {
-        if (!relTime) relTime = txt.replace(/\s+/g, "");
+      const rm = txt.match(relStandAloneRe);
+      if (rm && rm[1]) {
+        if (!relTime) relTime = rm[1].replace(/\s+/g, "");
         continue;
       }
       if (countsRe.test(txt)) continue;
@@ -573,11 +649,22 @@ func notificationsDOMFallbackJS(commentsOnly bool) string {
         if (tVal) relTime = tVal;
       }
     }
+    if (!relTime) {
+      for (const node of card.querySelectorAll("p, span")) {
+        const txt = (node.innerText || node.textContent || "").trim();
+        if (!txt || txt.length > 40) continue;
+        const tm = txt.match(relRe);
+        if (tm && tm[1]) {
+          relTime = tm[1].replace(/\s+/g, "");
+          break;
+        }
+      }
+    }
 
     const headline = rawP[0] || "";
     const hasCommentParam = Boolean(commentUrn || dashCommentUrn);
-    const headlineIsContent = /\b(?:commented|replied)\b|\b(?:mentioned|tagged)\s+you\b/i.test(headline);
-    if (!hasCommentParam && !headlineIsContent && noiseHeadlineRe.test(headline)) {
+    const explicitCommentAction = /\b(?:commented on|replied to)\b/i.test(headline);
+    if (!explicitCommentAction && noiseHeadlineRe.test(headline)) {
       continue;
     }
     if (commentsOnly) {
@@ -599,7 +686,7 @@ func notificationsDOMFallbackJS(commentsOnly bool) string {
       seenOut.add(key);
       outbound.push({ raw_url: rawUrl, resolved_url: resUrl });
     }
-    for (const link of card.querySelectorAll('a[href*="/safety/go/"], a[href^="http"]')) {
+    for (const link of card.querySelectorAll('a[href*="/safety/go"], a[href^="http"]')) {
       const lh = link.href || link.getAttribute("href") || "";
       if (!lh) continue;
       try {
@@ -626,17 +713,6 @@ func notificationsDOMFallbackJS(commentsOnly bool) string {
 
     if (!bodyText && outbound.length === 0) continue;
 
-    let remoteId = "";
-    if (commentUrn) {
-      remoteId = commentUrn;
-    } else if (dashCommentUrn) {
-      remoteId = dashCommentUrn;
-    } else if (highlightedUpdateType && urn) {
-      remoteId = "notif:" + highlightedUpdateType + ":" + urn;
-    } else if (urn) {
-      remoteId = "notif:" + urn;
-    }
-
     const isReply = Boolean(
       hasCommentParam ||
       commentsOnly ||
@@ -646,25 +722,40 @@ func notificationsDOMFallbackJS(commentsOnly bool) string {
     const inReplyToId = (isReply && urn) ? urn : "";
     const conversationId = (isReply && urn) ? urn : "";
 
-    const actorLink = card.querySelector('a[href*="/in/"], a[href*="/company/"]');
+    let actorLink = null;
     let authorURL = "";
-    if (actorLink) {
-      const rawActor = actorLink.getAttribute("href") || actorLink.href || "";
+    let authorHandle = "";
+    for (const cand of card.querySelectorAll('a[href*="/in/"], a[href*="/company/"]')) {
+      const rawActor = cand.getAttribute("href") || cand.href || "";
+      if (!rawActor) continue;
       try {
         const au = new URL(rawActor, "https://www.linkedin.com");
-        if ((au.protocol === "http:" || au.protocol === "https:") && au.hostname) {
+        const ah = au.hostname.toLowerCase();
+        const isLIHost = ah === "linkedin.com" || ah.endsWith(".linkedin.com");
+        const pm = au.pathname.match(/^\/(?:in|company)\/([^/?#]+)/);
+        if ((au.protocol === "http:" || au.protocol === "https:") && isLIHost && pm) {
+          actorLink = cand;
           authorURL = au.origin + au.pathname;
+          authorHandle = pm[1];
+          break;
         }
       } catch (_e) {}
     }
-    let authorHandle = "";
-    const hm = authorURL.match(/\/(?:in|company)\/([^/?#]+)/);
-    if (hm) authorHandle = hm[1];
 
     let authorName = "";
     const anchorStrong = a.querySelector("strong, b");
     if (anchorStrong) {
       authorName = (anchorStrong.innerText || anchorStrong.textContent || "").trim();
+    }
+    if (!authorName && actorLink) {
+      authorName = cleanAuthorName(actorLink.innerText || actorLink.textContent || "") ||
+        cleanAuthorName(actorLink.getAttribute("aria-label") || "");
+      if (!authorName) {
+        const actorImg = actorLink.querySelector("img[alt]");
+        if (actorImg) {
+          authorName = cleanAuthorName(actorImg.getAttribute("alt") || "");
+        }
+      }
     }
     if (!authorName) {
       const cardStrong = card.querySelector("strong, b");
@@ -672,19 +763,29 @@ func notificationsDOMFallbackJS(commentsOnly bool) string {
         authorName = (cardStrong.innerText || cardStrong.textContent || "").trim();
       }
     }
-    if (!authorName && actorLink) {
-      authorName = cleanAuthorName(actorLink.innerText || actorLink.textContent || "") ||
-        cleanAuthorName(actorLink.getAttribute("aria-label") || "");
-    }
     if (!authorName) authorName = authorHandle;
 
     let authorAvatarURL = "";
     for (const img of card.querySelectorAll("img[src]")) {
       const src = (img.src || img.getAttribute("src") || "").trim();
       const low = src.toLowerCase();
-      if (src && (low.includes("profile-displayphoto") || low.includes("company-logo"))) {
+      if (src && /^https?:/i.test(src) && (low.includes("profile-displayphoto") || low.includes("company-logo"))) {
         authorAvatarURL = src;
         break;
+      }
+    }
+
+    let remoteId = "";
+    if (commentUrn) {
+      remoteId = commentUrn;
+    } else if (dashCommentUrn) {
+      remoteId = dashCommentUrn;
+    } else if (urn) {
+      const uniq = (authorHandle ? authorHandle + "-" : "") + hashText((authorHandle || authorName) + "|" + bodyText.slice(0, 120));
+      if (highlightedUpdateType) {
+        remoteId = "notif:" + highlightedUpdateType + ":" + urn + ":" + uniq;
+      } else {
+        remoteId = "notif:" + urn + ":" + uniq;
       }
     }
 
@@ -757,9 +858,10 @@ func (a *Adapter) ParseDOMFallback(src model.Source, rawJSON []byte) ([]model.Ca
 		if urn == "" {
 			urn = extractActivityURN(it.Permalink)
 		}
+		authorURL := cleanActorURL(it.AuthorURL)
 		handle := strings.TrimSpace(it.AuthorHandle)
-		if handle == "" && it.AuthorURL != "" {
-			handle = extractSlugFromAuthorURL(it.AuthorURL)
+		if handle == "" && authorURL != "" {
+			handle = extractSlugFromAuthorURL(authorURL)
 		}
 		authorName := firstNonEmpty(cleanAccessibilityName(it.AuthorName), handle)
 		rawOutbound := make([]model.OutboundURL, 0, len(it.OutboundURLs)+2)
@@ -820,7 +922,7 @@ func (a *Adapter) ParseDOMFallback(src model.Source, rawJSON []byte) ([]model.Ca
 			InReplyToID:      inReplyToID,
 			AuthorHandle:     handle,
 			AuthorName:       authorName,
-			AuthorURL:        cleanActorURL(it.AuthorURL),
+			AuthorURL:        authorURL,
 			AuthorAvatarURL:  validHTTPURL(it.AuthorAvatarURL),
 			RepostedByHandle: strings.TrimSpace(it.RepostedByHandle),
 			RepostedByName:   strings.TrimSpace(it.RepostedByName),
@@ -957,28 +1059,39 @@ func looksLikeNotificationCard(m map[string]any) bool {
 
 func isUnfilteredBellNotificationResponse(reqURL string, included []any) bool {
 	if u, err := url.Parse(strings.TrimSpace(reqURL)); err == nil {
-		if strings.HasPrefix(u.Path, "/voyager/api/voyagerIdentityDashNotificationCards") {
+		isNotifEndpoint := strings.HasPrefix(u.Path, "/voyager/api/voyagerIdentityDashNotificationCards") ||
+			strings.HasPrefix(u.Path, "/voyager/api/voyagerNotificationsDash")
+		if isNotifEndpoint {
 			q := u.Query()
-			if q.Get("q") == "filterVanityName" {
-				fv := strings.TrimSpace(q.Get("filterVanityName"))
-				if fv == "" || strings.EqualFold(fv, "all") {
-					return true
-				}
+			fv := strings.TrimSpace(q.Get("filterVanityName"))
+			if fv != "" && !strings.EqualFold(fv, "all") {
+				return false
+			}
+			if q.Get("q") == "filterVanityName" && (fv == "" || strings.EqualFold(fv, "all")) {
+				return true
 			}
 		}
 	}
+	hasAllFilter := false
+	hasSpecificFilter := false
 	for _, item := range included {
 		m := asMap(item)
 		if m == nil {
 			continue
 		}
 		if asString(m["$type"]) == "com.linkedin.voyager.dash.notifications.NotificationFilter" {
-			if strings.EqualFold(strings.TrimSpace(asString(m["vanityName"])), "all") {
-				return true
+			vn := strings.TrimSpace(asString(m["vanityName"]))
+			if vn == "" {
+				continue
+			}
+			if strings.EqualFold(vn, "all") {
+				hasAllFilter = true
+			} else {
+				hasSpecificFilter = true
 			}
 		}
 	}
-	return false
+	return hasAllFilter && !hasSpecificFilter
 }
 
 type notificationCardMeta struct {
@@ -1084,19 +1197,15 @@ func isNoisyNotificationCard(card map[string]any) bool {
 		return true
 	}
 	m := extractNotificationMeta(card)
-	if isCommentOrReplyMeta(m) {
-		return false
-	}
 	metaUpper := strings.ToUpper(m.entityURN + " " + m.objectURN + " " + m.decodedAction + " " + m.highlightedUpdateType)
-	if strings.Contains(metaUpper, "MENTIONED_") ||
-		strings.Contains(metaUpper, "TAGGED_") ||
-		notifMentionHeadlineRe.MatchString(m.headline) {
-		return false
-	}
 	for _, marker := range []string{
 		"REACTED_TO_",
 		"LIKED_",
 		"CELEBRATED_",
+		"LOVED_",
+		"SUPPORTED_",
+		"FOUND_INSIGHTFUL_",
+		"CURIOUS_",
 		"VIEWED_",
 		"IMPRESSION",
 		"FOLLOWED_",
@@ -1110,7 +1219,10 @@ func isNoisyNotificationCard(card map[string]any) bool {
 			return true
 		}
 	}
-	return notifNoiseHeadlineRe.MatchString(m.headline)
+	if !notifExplicitCommentActionRe.MatchString(m.headline) && notifNoiseHeadlineRe.MatchString(m.headline) {
+		return true
+	}
+	return false
 }
 
 func parseNotificationCard(card map[string]any, urnMap map[string]map[string]any) (model.CapturedPost, bool) {
@@ -1345,10 +1457,12 @@ func cleanAccessibilityName(raw string) string {
 	if s == "" {
 		return ""
 	}
+	hadPhoto := false
 	low := strings.ToLower(s)
 	if strings.HasPrefix(low, "photo of ") {
 		s = strings.TrimSpace(s[len("photo of "):])
 		low = strings.ToLower(s)
+		hadPhoto = true
 	}
 	strippedProfile := false
 	for _, suffix := range []string{
@@ -1362,7 +1476,7 @@ func cleanAccessibilityName(raw string) string {
 			break
 		}
 	}
-	if strippedProfile && strings.HasPrefix(low, "view ") {
+	if !hadPhoto && strippedProfile && strings.HasPrefix(low, "view ") {
 		s = strings.TrimSpace(s[len("view "):])
 	}
 	return strings.TrimSpace(s)
@@ -1973,6 +2087,9 @@ func cleanActorURL(raw string) string {
 	if scheme != "http" && scheme != "https" {
 		return ""
 	}
+	if !isLinkedInHost(u.Hostname()) {
+		return ""
+	}
 	u.RawQuery = ""
 	u.Fragment = ""
 	return u.String()
@@ -1981,6 +2098,9 @@ func cleanActorURL(raw string) string {
 func extractSlugFromAuthorURL(raw string) string {
 	u, err := url.Parse(raw)
 	if err != nil {
+		return ""
+	}
+	if u.Host != "" && !isLinkedInHost(u.Hostname()) {
 		return ""
 	}
 	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
