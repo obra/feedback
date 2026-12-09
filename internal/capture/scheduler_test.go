@@ -24,20 +24,23 @@ import (
 )
 
 type mockTabSession struct {
-	mu            sync.Mutex
-	closed        bool
-	navigatedURLs []string
-	scrollDeltas  []float64
-	evalCalls     []string
-	waitQuietHits int
+	mu              sync.Mutex
+	closed          bool
+	navigatedURLs   []string
+	scrollDeltas    []float64
+	evalCalls       []string
+	cookieQueryURLs []string
+	waitQuietHits   int
 
-	pageInfo    cdp.PageInfo
-	ssrBlobs    [][]byte
-	cookies     string
-	responses   []cdp.CapturedResponse
-	evalHandler func(js string) (string, error)
-	scrollHook  func(call int, deltaY float64) error
-	navHook     func(url string) error
+	pageInfo      cdp.PageInfo
+	ssrBlobs      [][]byte
+	waitQuietHook func(ctx context.Context, quietFor, maxWait time.Duration) error
+	cookiesFn     func(targetURL string) string
+	cookies       string
+	responses     []cdp.CapturedResponse
+	evalHandler   func(js string) (string, error)
+	scrollHook    func(call int, deltaY float64) error
+	navHook       func(url string) error
 }
 
 func (m *mockTabSession) Navigate(ctx context.Context, targetURL string) error {
@@ -54,7 +57,11 @@ func (m *mockTabSession) Navigate(ctx context.Context, targetURL string) error {
 func (m *mockTabSession) WaitNetworkQuiet(ctx context.Context, quietFor, maxWait time.Duration) error {
 	m.mu.Lock()
 	m.waitQuietHits++
+	hook := m.waitQuietHook
 	m.mu.Unlock()
+	if hook != nil {
+		return hook(ctx, quietFor, maxWait)
+	}
 	return nil
 }
 
@@ -95,7 +102,12 @@ func (m *mockTabSession) ExtractSSRBlobs(ctx context.Context) ([][]byte, error) 
 
 func (m *mockTabSession) CookiesForURL(ctx context.Context, targetURL string) (string, error) {
 	m.mu.Lock()
+	m.cookieQueryURLs = append(m.cookieQueryURLs, targetURL)
+	fn := m.cookiesFn
 	defer m.mu.Unlock()
+	if fn != nil {
+		return fn(targetURL), nil
+	}
 	return m.cookies, nil
 }
 
@@ -972,5 +984,208 @@ func TestSchedulerQuotedPostEnrichmentAndNeedsLoginRecovery(t *testing.T) {
 	}
 	if len(qp.Media) != 1 || qp.Media[0].LocalSHA256 == "" || qp.Media[0].LocalExt != "png" {
 		t.Errorf("QuotedPost.Media = %+v", qp.Media)
+	}
+}
+
+func TestSchedulerIgnoresThirdPartyStatusChallenges(t *testing.T) {
+	ctx := context.Background()
+	st := openCaptureTestStore(t)
+	reg := all.NewDefaultRegistry()
+
+	validPayload := `{
+		"data": {"home": {"home_timeline_urt": {"instructions": [{"entries": [{
+			"entryId": "tweet-ok-1",
+			"content": {"itemContent": {"tweet_results": {"result": {
+				"rest_id": "ok-1",
+				"core": {"user_results": {"result": {"legacy": {"screen_name": "alice", "name": "Alice"}}}},
+				"legacy": {"id_str": "ok-1", "full_text": "All good", "created_at": "Wed Dec 09 01:00:00 +0000 2026"}
+			}}}}
+		}]}]}}}
+	}`
+
+	br := &mockBrowser{
+		openFn: func(platform string, matcher func(url, mime string, status int) bool) (cdp.TabSession, error) {
+			return &mockTabSession{
+				pageInfo: cdp.PageInfo{URL: "https://x.com/home", Title: "Home / X"},
+				responses: []cdp.CapturedResponse{
+					{RequestID: "tp-401", URL: "https://analytics.tracker.example/beacon", Status: 401, MIMEType: "text/plain"},
+					{RequestID: "tp-403", URL: "https://fonts.cdn.example/inter.woff2", Status: 403, MIMEType: "font/woff2"},
+					{RequestID: "tp-429", URL: "https://telemetry.thirdparty.example/collect", Status: 429, MIMEType: "application/json"},
+					{RequestID: "tp-suffix", URL: "https://evil-x.com/pixel", Status: 403, MIMEType: "image/gif"},
+					{RequestID: "x-ok", URL: "https://x.com/i/api/graphql/abc/HomeLatestTimeline", Status: 200, MIMEType: "application/json", Body: []byte(validPayload)},
+				},
+			}, nil
+		},
+	}
+
+	sched := NewScheduler(st, reg, br, nil, nil, fastTestOptions())
+	srcs, _ := st.ListSources(ctx, model.PlatformX)
+	count, err := sched.TriggerSource(ctx, srcs[0].ID)
+	if err != nil {
+		t.Fatalf("third-party 401/403/429 should not fail visit, got err: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("count = %d, want 1", count)
+	}
+	plat, _ := st.GetPlatform(ctx, model.PlatformX)
+	if plat.Status != model.StatusActive || plat.ConsecutiveErrors != 0 {
+		t.Errorf("platform should be active with 0 errors, got %+v", plat)
+	}
+	events, _ := st.ListSystemEvents(ctx, 10)
+	if len(events) != 0 {
+		t.Errorf("expected 0 system events, got %+v", events)
+	}
+}
+
+func TestSchedulerMediaCookiesScopedPerMediaHost(t *testing.T) {
+	ctx := context.Background()
+	st := openCaptureTestStore(t)
+	reg := all.NewDefaultRegistry()
+
+	pngBytes := makePNGBytes(t)
+	// srvMediaHost simulates a platform media CDN (127.0.0.1) requiring its own CDN cookie.
+	srvMediaHost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Cookie") != "cdn_tok=media-only" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		_, _ = w.Write(pngBytes)
+	}))
+	defer srvMediaHost.Close()
+
+	// srvForeignHost simulates an unrelated host (localhost vs 127.0.0.1) checking that NO cookies leak.
+	var foreignReceivedCookie string
+	srvForeignHost := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		foreignReceivedCookie = r.Header.Get("Cookie")
+		if foreignReceivedCookie != "" {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		// Force 401 once so MediaCache retries only if cookieHeader != "".
+		w.WriteHeader(http.StatusUnauthorized)
+	}))
+	defer srvForeignHost.Close()
+	foreignURL := strings.Replace(srvForeignHost.URL, "127.0.0.1", "localhost", 1)
+
+	mediaCache := media.NewCache(st, t.TempDir(), 10<<20, srvMediaHost.Client())
+
+	payload := `{
+		"data": {"home": {"home_timeline_urt": {"instructions": [{"entries": [{
+			"entryId": "tweet-media-scope",
+			"content": {"itemContent": {"tweet_results": {"result": {
+				"rest_id": "m-1",
+				"core": {"user_results": {"result": {"legacy": {"screen_name": "alice", "name": "Alice"}}}},
+				"legacy": {
+					"id_str": "m-1",
+					"full_text": "Scoped cookies",
+					"created_at": "Wed Dec 09 01:00:00 +0000 2026",
+					"extended_entities": {"media": [
+						{"type": "photo", "media_url_https": "` + srvMediaHost.URL + `/1.png"},
+						{"type": "photo", "media_url_https": "` + srvMediaHost.URL + `/2.png"},
+						{"type": "photo", "media_url_https": "` + foreignURL + `/3.png"}
+					]}
+				}
+			}}}}
+		}]}]}}}
+	}`
+
+	var lastTab *mockTabSession
+	br := &mockBrowser{
+		openFn: func(platform string, matcher func(url, mime string, status int) bool) (cdp.TabSession, error) {
+			lastTab = &mockTabSession{
+				pageInfo: cdp.PageInfo{URL: "https://x.com/home", Title: "Home / X"},
+				cookiesFn: func(u string) string {
+					switch {
+					case strings.Contains(u, "x.com"):
+						return "auth_token=TOP_SECRET_PRIMARY"
+					case strings.HasPrefix(u, srvMediaHost.URL):
+						return "cdn_tok=media-only"
+					default:
+						return ""
+					}
+				},
+				responses: []cdp.CapturedResponse{
+					{RequestID: "1", URL: "https://x.com/i/api/graphql/abc/HomeLatestTimeline", Status: 200, MIMEType: "application/json", Body: []byte(payload)},
+				},
+			}
+			return lastTab, nil
+		},
+	}
+
+	sched := NewScheduler(st, reg, br, nil, mediaCache, fastTestOptions())
+	srcs, _ := st.ListSources(ctx, model.PlatformX)
+	count, err := sched.TriggerSource(ctx, srcs[0].ID)
+	if err != nil || count != 1 {
+		t.Fatalf("TriggerSource() err=%v count=%d", err, count)
+	}
+
+	// Primary targetURL (https://x.com/home) must NEVER be queried for media cookies.
+	for _, q := range lastTab.cookieQueryURLs {
+		if strings.Contains(q, "x.com") {
+			t.Fatalf("CookiesForURL queried primary platform URL %q; cross-host leak risk!", q)
+		}
+	}
+	// srvMediaHost had 2 images on the same host: CookiesForURL must be cached per host (1 query for srvMediaHost, 1 for foreignURL = 2 total).
+	if len(lastTab.cookieQueryURLs) != 2 {
+		t.Fatalf("cookieQueryURLs = %v (len %d), want 2 (1 per unique media host)", lastTab.cookieQueryURLs, len(lastTab.cookieQueryURLs))
+	}
+	if foreignReceivedCookie != "" {
+		t.Fatalf("foreign media host received cookies %q, want empty", foreignReceivedCookie)
+	}
+
+	posts, _ := st.ListPostsBySource(ctx, srcs[0].ID, 10)
+	if len(posts) != 1 || len(posts[0].Media) != 3 {
+		t.Fatalf("posts media mismatch: %+v", posts)
+	}
+	if posts[0].Media[0].LocalSHA256 == "" || posts[0].Media[1].LocalSHA256 == "" {
+		t.Errorf("expected both srvMediaHost images cached with host-scoped cookie")
+	}
+}
+
+func TestSchedulerMidVisitVNCInterruptsWaitNetworkQuiet(t *testing.T) {
+	ctx := context.Background()
+	st := openCaptureTestStore(t)
+	reg := all.NewDefaultRegistry()
+
+	var sched *Scheduler
+	var tab *mockTabSession
+
+	br := &mockBrowser{
+		openFn: func(platform string, matcher func(url, mime string, status int) bool) (cdp.TabSession, error) {
+			tab = &mockTabSession{
+				pageInfo: cdp.PageInfo{URL: "https://x.com/home", Title: "Home / X"},
+				waitQuietHook: func(wctx context.Context, quietFor, maxWait time.Duration) error {
+					go func() {
+						time.Sleep(15 * time.Millisecond)
+						sched.VNCConnected()
+					}()
+					select {
+					case <-wctx.Done():
+						return wctx.Err()
+					case <-time.After(5 * time.Second):
+						return nil
+					}
+				},
+			}
+			return tab, nil
+		},
+	}
+
+	sched = NewScheduler(st, reg, br, nil, nil, fastTestOptions())
+	srcs, _ := st.ListSources(ctx, model.PlatformX)
+
+	start := time.Now()
+	_, err := sched.TriggerSource(ctx, srcs[0].ID)
+	elapsed := time.Since(start)
+
+	if err == nil || err.Error() != "capture paused while browser view is open" {
+		t.Fatalf("TriggerSource() err = %v, want %q", err, "capture paused while browser view is open")
+	}
+	if elapsed >= 500*time.Millisecond {
+		t.Fatalf("VNCConnected did not cancel WaitNetworkQuiet promptly; took %v", elapsed)
+	}
+	if !tab.closed {
+		t.Error("expected capture tab closed after VNC interruption")
 	}
 }

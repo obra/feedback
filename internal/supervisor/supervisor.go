@@ -30,7 +30,7 @@ const (
 	defaultBackoffBase      = 1 * time.Second
 	defaultBackoffMax       = 30 * time.Second
 	defaultStopGrace        = 10 * time.Second
-	defaultRecyclePause     = 1 * time.Second
+	defaultRecyclePause     = 2 * time.Second
 	defaultBusyPollInterval = 2 * time.Second
 	stableResetWindow       = 30 * time.Second
 )
@@ -258,11 +258,16 @@ func (s *Supervisor) Start(ctx context.Context) error {
 		}
 
 		s.mu.Lock()
+		if !s.started {
+			s.mu.Unlock()
+			terminateProc(proc, spawnWaiter(proc), s.stopGrace)
+			return nil
+		}
 		s.order = append(s.order, spec.Name)
 		s.children[spec.Name] = mc
+		s.childWg.Add(1)
 		s.mu.Unlock()
 
-		s.childWg.Add(1)
 		go func(m *managedChild, p Process) {
 			defer s.childWg.Done()
 			m.supervise(p)
@@ -288,10 +293,13 @@ func (s *Supervisor) Start(ctx context.Context) error {
 		s.state = StateRunning
 	}
 	recInt := s.recycleInterval
+	shouldStartRecycle := s.started && recInt > 0
+	if shouldStartRecycle {
+		s.bgWg.Add(1)
+	}
 	s.mu.Unlock()
 
-	if recInt > 0 {
-		s.bgWg.Add(1)
+	if shouldStartRecycle {
 		go func() {
 			defer s.bgWg.Done()
 			s.runRecycleLoop(bgCtx, recInt)
@@ -326,7 +334,6 @@ func (s *Supervisor) Stop(ctx context.Context) error {
 	if s.stopCh != nil {
 		close(s.stopCh)
 	}
-	order := append([]string(nil), s.order...)
 	children := make(map[string]*managedChild, len(s.children))
 	for k, v := range s.children {
 		children[k] = v
@@ -337,20 +344,29 @@ func (s *Supervisor) Stop(ctx context.Context) error {
 	s.bgWg.Wait()
 
 	if deadline, ok := ctx.Deadline(); ok {
-		if rem := time.Until(deadline); rem > 0 && rem < grace {
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			grace = time.Nanosecond
+		} else if rem < grace {
 			grace = rem
 		}
 	}
 
-	for i := len(order) - 1; i >= 0; i-- {
-		mc := children[order[i]]
-		if mc != nil {
-			_ = mc.send(childCmd{kind: cmdStop, grace: grace})
+	var stopWg sync.WaitGroup
+	for _, mc := range children {
+		if mc == nil {
+			continue
 		}
+		stopWg.Add(1)
+		go func(child *managedChild) {
+			defer stopWg.Done()
+			_ = child.send(childCmd{kind: cmdStop, grace: grace})
+		}(mc)
 	}
 
 	doneCh := make(chan struct{})
 	go func() {
+		stopWg.Wait()
 		s.childWg.Wait()
 		close(doneCh)
 	}()
@@ -717,13 +733,8 @@ func (mc *managedChild) supervise(initial Process) {
 				cmd.ack <- err
 			}
 		case <-timer.C:
-			var err error
-			curProc, waitDone, startedAt, err = mc.launch()
-			if err != nil {
-				attempt++
-			} else {
-				attempt++
-			}
+			curProc, waitDone, startedAt, _ = mc.launch()
+			attempt++
 		}
 	}
 }

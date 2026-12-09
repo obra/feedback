@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -59,6 +60,8 @@ type Scheduler struct {
 	pauseMu           sync.Mutex
 	vncDisconnectedAt time.Time
 	vncWakeCh         chan struct{}
+	nextCancelID      uint64
+	visitCancels      map[uint64]context.CancelFunc
 
 	captureMu sync.Mutex
 
@@ -126,6 +129,10 @@ func (s *Scheduler) VNCConnected() {
 		close(s.vncWakeCh)
 		s.vncWakeCh = make(chan struct{})
 	}
+	for id, cancel := range s.visitCancels {
+		cancel()
+		delete(s.visitCancels, id)
+	}
 	s.pauseMu.Unlock()
 }
 
@@ -155,6 +162,30 @@ func (s *Scheduler) ClearVNCGrace() {
 // IsBusy reports whether Chrome is currently serving a VNC session or running a capture visit.
 func (s *Scheduler) IsBusy() bool {
 	return s.activeVNC.Load() > 0 || s.capturing.Load()
+}
+
+func (s *Scheduler) withVNCInterrupt(parent context.Context) (context.Context, context.CancelFunc) {
+	visitCtx, cancel := context.WithCancel(parent)
+	s.pauseMu.Lock()
+	if s.activeVNC.Load() > 0 {
+		s.pauseMu.Unlock()
+		cancel()
+		return visitCtx, cancel
+	}
+	id := s.nextCancelID
+	s.nextCancelID++
+	if s.visitCancels == nil {
+		s.visitCancels = make(map[uint64]context.CancelFunc)
+	}
+	s.visitCancels[id] = cancel
+	s.pauseMu.Unlock()
+
+	return visitCtx, func() {
+		s.pauseMu.Lock()
+		delete(s.visitCancels, id)
+		s.pauseMu.Unlock()
+		cancel()
+	}
 }
 
 // IsGlobalPaused reads the persisted global pause setting from SQLite.
@@ -344,8 +375,14 @@ func (s *Scheduler) captureSourceLocked(ctx context.Context, src model.Source) (
 	s.capturing.Store(true)
 	defer s.capturing.Store(false)
 
-	tab, err := s.browser.OpenCaptureTab(ctx, src.Platform, adapter.MatchResponse)
+	visitCtx, visitCancel := s.withVNCInterrupt(ctx)
+	defer visitCancel()
+
+	tab, err := s.browser.OpenCaptureTab(visitCtx, src.Platform, adapter.MatchResponse)
 	if err != nil {
+		if s.ActiveVNC() > 0 && ctx.Err() == nil {
+			return 0, errVNCPaused
+		}
 		s.recordSourceFailure(ctx, src, err.Error())
 		return 0, err
 	}
@@ -358,11 +395,17 @@ func (s *Scheduler) captureSourceLocked(ctx context.Context, src model.Source) (
 	if s.ActiveVNC() > 0 {
 		return 0, errVNCPaused
 	}
-	if err := tab.Navigate(ctx, targetURL); err != nil {
+	if err := tab.Navigate(visitCtx, targetURL); err != nil {
+		if s.ActiveVNC() > 0 && ctx.Err() == nil {
+			return 0, errVNCPaused
+		}
 		s.recordSourceFailure(ctx, src, err.Error())
 		return 0, err
 	}
-	if err := tab.WaitNetworkQuiet(ctx, s.networkQuietFor, s.networkMaxWait); err != nil {
+	if err := tab.WaitNetworkQuiet(visitCtx, s.networkQuietFor, s.networkMaxWait); err != nil {
+		if s.ActiveVNC() > 0 && ctx.Err() == nil {
+			return 0, errVNCPaused
+		}
 		s.recordSourceFailure(ctx, src, err.Error())
 		return 0, err
 	}
@@ -370,13 +413,13 @@ func (s *Scheduler) captureSourceLocked(ctx context.Context, src model.Source) (
 		return 0, errVNCPaused
 	}
 
-	if info, infoErr := tab.CurrentPageInfo(ctx); infoErr == nil {
+	if info, infoErr := tab.CurrentPageInfo(visitCtx); infoErr == nil {
 		if kind, reason := adapter.DetectChallenge(info.URL, info.Title, info.BodySnippet); kind != adapters.ChallengeNone {
 			return s.handleChallenge(ctx, src, plat, kind, reason)
 		}
 	}
-	if earlyResps, rerr := tab.CapturedResponses(ctx); rerr == nil {
-		if kind, reason := detectStatusChallenge(src.Platform, earlyResps); kind != adapters.ChallengeNone {
+	if earlyResps, rerr := tab.CapturedResponses(visitCtx); rerr == nil {
+		if kind, reason := detectStatusChallenge(adapter, src.Platform, earlyResps); kind != adapters.ChallengeNone {
 			return s.handleChallenge(ctx, src, plat, kind, reason)
 		}
 	}
@@ -385,11 +428,17 @@ func (s *Scheduler) captureSourceLocked(ctx context.Context, src model.Source) (
 		if s.ActiveVNC() > 0 {
 			return 0, errVNCPaused
 		}
-		if _, err := tab.EvalString(ctx, preJS); err != nil {
+		if _, err := tab.EvalString(visitCtx, preJS); err != nil {
+			if s.ActiveVNC() > 0 && ctx.Err() == nil {
+				return 0, errVNCPaused
+			}
 			s.recordSourceFailure(ctx, src, err.Error())
 			return 0, err
 		}
-		if err := tab.WaitNetworkQuiet(ctx, s.networkQuietFor, s.networkMaxWait); err != nil {
+		if err := tab.WaitNetworkQuiet(visitCtx, s.networkQuietFor, s.networkMaxWait); err != nil {
+			if s.ActiveVNC() > 0 && ctx.Err() == nil {
+				return 0, errVNCPaused
+			}
 			s.recordSourceFailure(ctx, src, err.Error())
 			return 0, err
 		}
@@ -400,7 +449,10 @@ func (s *Scheduler) captureSourceLocked(ctx context.Context, src model.Source) (
 			return 0, errVNCPaused
 		}
 		deltaY := 500 + rand.Float64()*400
-		if err := tab.ScrollWheel(ctx, deltaY); err != nil {
+		if err := tab.ScrollWheel(visitCtx, deltaY); err != nil {
+			if s.ActiveVNC() > 0 && ctx.Err() == nil {
+				return 0, errVNCPaused
+			}
 			s.recordSourceFailure(ctx, src, err.Error())
 			return 0, err
 		}
@@ -408,7 +460,7 @@ func (s *Scheduler) captureSourceLocked(ctx context.Context, src model.Source) (
 			return 0, errVNCPaused
 		}
 		pause := randomPause(s.opts.ScrollMinPause, s.opts.ScrollMaxPause)
-		if err := s.sleepInterruptible(ctx, pause); err != nil {
+		if err := s.sleepInterruptible(visitCtx, pause); err != nil {
 			return 0, err
 		}
 	}
@@ -416,12 +468,15 @@ func (s *Scheduler) captureSourceLocked(ctx context.Context, src model.Source) (
 	if s.ActiveVNC() > 0 {
 		return 0, errVNCPaused
 	}
-	resps, err := tab.CapturedResponses(ctx)
+	resps, err := tab.CapturedResponses(visitCtx)
 	if err != nil {
+		if s.ActiveVNC() > 0 && ctx.Err() == nil {
+			return 0, errVNCPaused
+		}
 		s.recordSourceFailure(ctx, src, err.Error())
 		return 0, err
 	}
-	if kind, reason := detectStatusChallenge(src.Platform, resps); kind != adapters.ChallengeNone {
+	if kind, reason := detectStatusChallenge(adapter, src.Platform, resps); kind != adapters.ChallengeNone {
 		return s.handleChallenge(ctx, src, plat, kind, reason)
 	}
 
@@ -456,7 +511,7 @@ func (s *Scheduler) captureSourceLocked(ctx context.Context, src model.Source) (
 	}
 
 	if adapter.NeedsSSRData() {
-		if blobs, berr := tab.ExtractSSRBlobs(ctx); berr == nil {
+		if blobs, berr := tab.ExtractSSRBlobs(visitCtx); berr == nil {
 			for _, blob := range blobs {
 				pr, perr := adapter.ParseSSRBlob(src, blob)
 				if perr != nil {
@@ -472,7 +527,7 @@ func (s *Scheduler) captureSourceLocked(ctx context.Context, src model.Source) (
 
 	warningErr := ""
 	if len(capturedPosts) == 0 {
-		if info, infoErr := tab.CurrentPageInfo(ctx); infoErr == nil {
+		if info, infoErr := tab.CurrentPageInfo(visitCtx); infoErr == nil {
 			if kind, reason := adapter.DetectChallenge(info.URL, info.Title, info.BodySnippet); kind != adapters.ChallengeNone {
 				return s.handleChallenge(ctx, src, plat, kind, reason)
 			}
@@ -481,7 +536,7 @@ func (s *Scheduler) captureSourceLocked(ctx context.Context, src model.Source) (
 			return 0, errVNCPaused
 		}
 		if domJS := adapter.DOMFallbackJS(src); domJS != "" {
-			if raw, derr := tab.EvalString(ctx, domJS); derr == nil && strings.TrimSpace(raw) != "" {
+			if raw, derr := tab.EvalString(visitCtx, domJS); derr == nil && strings.TrimSpace(raw) != "" {
 				if domPosts, perr := adapter.ParseDOMFallback(src, []byte(raw)); perr == nil && len(domPosts) > 0 {
 					appendUnique(domPosts)
 					warningErr = domFallbackWarning
@@ -490,11 +545,7 @@ func (s *Scheduler) captureSourceLocked(ctx context.Context, src model.Source) (
 		}
 	}
 
-	var cookieHeader string
-	if s.mediaCache != nil && anyMediaRefs(capturedPosts) && s.ActiveVNC() == 0 {
-		cookieHeader, _ = tab.CookiesForURL(ctx, targetURL)
-	}
-
+	mediaCookies := make(map[string]string)
 	now := s.now()
 	savedCount := 0
 	cachedAnyMedia := false
@@ -506,7 +557,7 @@ func (s *Scheduler) captureSourceLocked(ctx context.Context, src model.Source) (
 		if cp.RemoteID == "" {
 			continue
 		}
-		s.enrichCapturedPost(ctx, &cp, cookieHeader, &cachedAnyMedia)
+		s.enrichCapturedPost(ctx, tab, mediaCookies, &cp, &cachedAnyMedia)
 
 		post := model.Post{
 			Platform:           cp.Platform,
@@ -559,7 +610,7 @@ func (s *Scheduler) captureSourceLocked(ctx context.Context, src model.Source) (
 	return savedCount, nil
 }
 
-func (s *Scheduler) enrichCapturedPost(ctx context.Context, cp *model.CapturedPost, cookieHeader string, cachedAny *bool) {
+func (s *Scheduler) enrichCapturedPost(ctx context.Context, tab cdp.TabSession, mediaCookies map[string]string, cp *model.CapturedPost, cachedAny *bool) {
 	if s.unshortener != nil {
 		cp.OutboundURLs = s.resolveOutboundList(ctx, cp.OutboundURLs)
 		if cp.QuotedPost != nil {
@@ -567,9 +618,9 @@ func (s *Scheduler) enrichCapturedPost(ctx context.Context, cp *model.CapturedPo
 		}
 	}
 	if s.mediaCache != nil {
-		cp.Media = s.cacheMediaList(ctx, cp.Media, cookieHeader, cachedAny)
+		cp.Media = s.cacheMediaList(ctx, tab, mediaCookies, cp.Media, cachedAny)
 		if cp.QuotedPost != nil {
-			cp.QuotedPost.Media = s.cacheMediaList(ctx, cp.QuotedPost.Media, cookieHeader, cachedAny)
+			cp.QuotedPost.Media = s.cacheMediaList(ctx, tab, mediaCookies, cp.QuotedPost.Media, cachedAny)
 		}
 	}
 }
@@ -595,7 +646,7 @@ func (s *Scheduler) resolveOutboundList(ctx context.Context, list []model.Outbou
 	return out
 }
 
-func (s *Scheduler) cacheMediaList(ctx context.Context, list []model.MediaRef, cookieHeader string, cachedAny *bool) []model.MediaRef {
+func (s *Scheduler) cacheMediaList(ctx context.Context, tab cdp.TabSession, mediaCookies map[string]string, list []model.MediaRef, cachedAny *bool) []model.MediaRef {
 	if len(list) == 0 {
 		return list
 	}
@@ -606,6 +657,7 @@ func (s *Scheduler) cacheMediaList(ctx context.Context, list []model.MediaRef, c
 		if srcURL == "" {
 			continue
 		}
+		cookieHeader := s.cookiesForMediaURL(ctx, tab, mediaCookies, srcURL)
 		asset, err := s.mediaCache.FetchAndStore(ctx, srcURL, cookieHeader)
 		if err != nil || asset == nil {
 			continue
@@ -617,6 +669,26 @@ func (s *Scheduler) cacheMediaList(ctx context.Context, list []model.MediaRef, c
 		*cachedAny = true
 	}
 	return out
+}
+
+func (s *Scheduler) cookiesForMediaURL(ctx context.Context, tab cdp.TabSession, cache map[string]string, srcURL string) string {
+	if tab == nil || s.ActiveVNC() > 0 {
+		return ""
+	}
+	u, err := url.Parse(strings.TrimSpace(srcURL))
+	if err != nil || u.Host == "" {
+		return ""
+	}
+	hostKey := strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+	if cached, ok := cache[hostKey]; ok {
+		return cached
+	}
+	ck, err := tab.CookiesForURL(ctx, srcURL)
+	if err != nil {
+		ck = ""
+	}
+	cache[hostKey] = ck
+	return ck
 }
 
 func (s *Scheduler) handleChallenge(ctx context.Context, src model.Source, plat model.Platform, kind adapters.ChallengeKind, reason string) (int, error) {
@@ -702,18 +774,53 @@ func (s *Scheduler) sleepInterruptible(ctx context.Context, d time.Duration) err
 	}
 }
 
-func detectStatusChallenge(platform string, resps []cdp.CapturedResponse) (adapters.ChallengeKind, string) {
+func detectStatusChallenge(adapter adapters.Adapter, platform string, resps []cdp.CapturedResponse) (adapters.ChallengeKind, string) {
 	for _, r := range resps {
+		if !isPlatformChallengeURL(adapter, platform, r.URL) {
+			continue
+		}
 		if r.Status == http.StatusUnauthorized || r.Status == http.StatusForbidden {
 			return adapters.ChallengeLogin, fmt.Sprintf("%s HTTP %d on %s", platformDisplayName(platform), r.Status, r.URL)
 		}
 	}
 	for _, r := range resps {
+		if !isPlatformChallengeURL(adapter, platform, r.URL) {
+			continue
+		}
 		if r.Status == http.StatusTooManyRequests {
 			return adapters.ChallengeRateLimited, fmt.Sprintf("%s HTTP 429 rate limited on %s", platformDisplayName(platform), r.URL)
 		}
 	}
 	return adapters.ChallengeNone, ""
+}
+
+func isPlatformChallengeURL(adapter adapters.Adapter, platform, rawURL string) bool {
+	if adapter != nil && adapter.MatchResponse(rawURL, "application/json", http.StatusOK) {
+		return true
+	}
+	u, err := url.Parse(strings.TrimSpace(rawURL))
+	if err != nil || u.Host == "" {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	switch strings.ToLower(strings.TrimSpace(platform)) {
+	case model.PlatformX:
+		return matchesDomain(host, "x.com") || matchesDomain(host, "twitter.com")
+	case model.PlatformThreads:
+		return matchesDomain(host, "threads.com") || matchesDomain(host, "threads.net")
+	case model.PlatformLinkedIn:
+		return matchesDomain(host, "linkedin.com")
+	default:
+		return false
+	}
+}
+
+func matchesDomain(host, domain string) bool {
+	return host == domain || strings.HasSuffix(host, "."+domain)
 }
 
 func rateLimitCooldown(consecutiveErrors int) time.Duration {
@@ -747,18 +854,6 @@ func randomPause(minPause, maxPause time.Duration) time.Duration {
 	}
 	span := maxPause - minPause
 	return minPause + time.Duration(rand.Int64N(int64(span)+1))
-}
-
-func anyMediaRefs(posts []model.CapturedPost) bool {
-	for _, p := range posts {
-		if len(p.Media) > 0 {
-			return true
-		}
-		if p.QuotedPost != nil && len(p.QuotedPost.Media) > 0 {
-			return true
-		}
-	}
-	return false
 }
 
 func platformDisplayName(p string) string {

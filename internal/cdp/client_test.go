@@ -37,6 +37,7 @@ type mockCDPServer struct {
 	closeCalls     []string
 	activateCalls  []string
 	rpcs           []recordedRPC
+	rpcTargets     map[string][]string
 	activeConn     *websocket.Conn
 	writeMu        sync.Mutex
 	bodies         map[string]mockBody
@@ -55,9 +56,10 @@ type mockBody struct {
 func newMockCDPServer(t *testing.T) *mockCDPServer {
 	t.Helper()
 	m := &mockCDPServer{
-		t:        t,
-		upgrader: websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }},
-		bodies:   make(map[string]mockBody),
+		t:          t,
+		upgrader:   websocket.Upgrader{CheckOrigin: func(r *http.Request) bool { return true }},
+		bodies:     make(map[string]mockBody),
+		rpcTargets: make(map[string][]string),
 	}
 
 	mux := http.NewServeMux()
@@ -137,6 +139,7 @@ func newMockCDPServer(t *testing.T) *mockCDPServer {
 	})
 
 	mux.HandleFunc("/devtools/page/", func(w http.ResponseWriter, r *http.Request) {
+		targetID := strings.TrimPrefix(r.URL.Path, "/devtools/page/")
 		conn, err := m.upgrader.Upgrade(w, r, nil)
 		if err != nil {
 			return
@@ -157,6 +160,7 @@ func newMockCDPServer(t *testing.T) *mockCDPServer {
 			}
 			m.mu.Lock()
 			m.rpcs = append(m.rpcs, req)
+			m.rpcTargets[targetID] = append(m.rpcTargets[targetID], req.Method)
 			m.mu.Unlock()
 
 			resp := m.handleRPC(req)
@@ -767,4 +771,104 @@ func TestNavigateVisibleTab(t *testing.T) {
 			t.Errorf("activateCalls = %v, want [interactive-1] (should skip capture tab)", m.activateCalls)
 		}
 	})
+
+	t.Run("opens new tab when only capture tab exists", func(t *testing.T) {
+		m := newMockCDPServer(t)
+		m.requirePut = true
+
+		client := NewClient(m.httpSrv.URL)
+		capTab, err := client.OpenCaptureTab(ctx, "x", nil)
+		if err != nil {
+			t.Fatalf("OpenCaptureTab() error: %v", err)
+		}
+		defer func() { _ = capTab.Close(ctx) }()
+
+		// /json/list contains ONLY the open capture tab (tab-1).
+		if err := client.NavigateVisibleTab(ctx, "https://www.threads.com"); err != nil {
+			t.Fatalf("NavigateVisibleTab() error: %v", err)
+		}
+
+		m.mu.Lock()
+		defer m.mu.Unlock()
+		if m.newTabCalls != 2 {
+			t.Errorf("newTabCalls = %d, want 2 (must open new visible tab instead of reusing capture tab)", m.newTabCalls)
+		}
+		for _, method := range m.rpcTargets["tab-1"] {
+			if method == "Page.navigate" {
+				t.Errorf("NavigateVisibleTab hijacked capture tab tab-1 with Page.navigate")
+			}
+		}
+		var navigatedOnNew bool
+		for _, method := range m.rpcTargets["tab-2"] {
+			if method == "Page.navigate" {
+				navigatedOnNew = true
+			}
+		}
+		if !navigatedOnNew {
+			t.Errorf("expected Page.navigate on newly opened tab-2, got rpcTargets[tab-2]=%v", m.rpcTargets["tab-2"])
+		}
+	})
+}
+
+func TestConcurrentPingDuringRPCWrites(t *testing.T) {
+	ctx := context.Background()
+	m := newMockCDPServer(t)
+	m.requirePut = true
+
+	client := NewClient(m.httpSrv.URL)
+	tab, err := client.OpenCaptureTab(ctx, "x", nil)
+	if err != nil {
+		t.Fatalf("OpenCaptureTab() error: %v", err)
+	}
+	defer func() { _ = tab.Close(ctx) }()
+
+	var pongCount atomic.Int32
+	m.mu.Lock()
+	conn := m.activeConn
+	m.mu.Unlock()
+	conn.SetPongHandler(func(appData string) error {
+		pongCount.Add(1)
+		return nil
+	})
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			m.writeMu.Lock()
+			_ = conn.WriteControl(websocket.PingMessage, []byte("hb"), time.Now().Add(time.Second))
+			m.writeMu.Unlock()
+			time.Sleep(time.Millisecond)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			if _, err := tab.EvalString(ctx, "1+1"); err != nil {
+				t.Errorf("EvalString failed during ping: %v", err)
+				return
+			}
+		}
+	}()
+	wg.Wait()
+
+	if pongCount.Load() == 0 {
+		t.Errorf("expected Pong responses to server Ping frames")
+	}
+
+	// Verify 16 MiB WebSocket read limit rejects oversized frames instead of buffering unbounded payloads.
+	oversized := make([]byte, (16<<20)+1024)
+	oversized[0] = '{'
+	oversized[len(oversized)-1] = '}'
+	m.writeMu.Lock()
+	_ = conn.WriteMessage(websocket.TextMessage, oversized)
+	m.writeMu.Unlock()
+
+	ts := tab.(*tabSession)
+	select {
+	case <-ts.done:
+	case <-time.After(time.Second):
+		t.Fatal("expected WebSocket readLoop to close on >16 MiB frame")
+	}
 }

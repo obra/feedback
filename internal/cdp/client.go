@@ -22,6 +22,7 @@ const (
 	defaultNetworkQuietFor = 500 * time.Millisecond
 	defaultNetworkMaxWait  = 15 * time.Second
 	maxResponseBodyBytes   = 4 << 20 // 4 MiB
+	maxWSReadLimit         = 16 << 20
 )
 
 // CapturedResponse holds a passively observed HTTP response and its body from Chrome CDP.
@@ -198,15 +199,6 @@ func (c *Client) NavigateVisibleTab(ctx context.Context, targetURL string) error
 		}
 	}
 	if !found {
-		for _, t := range targets {
-			if t.Type == "page" && strings.TrimSpace(t.WebSocketDebuggerURL) != "" {
-				chosen = t
-				found = true
-				break
-			}
-		}
-	}
-	if !found {
 		chosen, err = c.openNewTab(ctx, "about:blank")
 		if err != nil {
 			return err
@@ -377,6 +369,18 @@ func (c *Client) newTabSession(ctx context.Context, target jsonTarget, matcher f
 		netNotify:    make(chan struct{}),
 		done:         make(chan struct{}),
 	}
+
+	conn.SetReadLimit(maxWSReadLimit)
+	conn.SetPingHandler(func(appData string) error {
+		s.writeMu.Lock()
+		err := conn.WriteControl(websocket.PongMessage, []byte(appData), time.Now().Add(time.Second))
+		s.writeMu.Unlock()
+		if errors.Is(err, websocket.ErrCloseSent) {
+			return nil
+		}
+		return err
+	})
+
 	go s.readLoop()
 	return s, nil
 }

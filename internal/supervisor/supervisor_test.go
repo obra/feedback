@@ -525,3 +525,43 @@ func TestBackgroundRecycleTimerDefersWhileBusy(t *testing.T) {
 	busy.Store(false)
 	waitForCond(t, time.Second, func() bool { return h.count("chrome") >= 2 }, "deferred background chrome recycle")
 }
+
+func TestStopChildrenConcurrentlyAndDefaultRecyclePause(t *testing.T) {
+	if defaultRecyclePause != 2*time.Second {
+		t.Errorf("defaultRecyclePause = %v, want 2s", defaultRecyclePause)
+	}
+
+	ctx := context.Background()
+	h := newFakeHarness()
+	for _, name := range []string{"xvfb", "fluxbox", "x11vnc", "websockify", "chrome"} {
+		h.ignoreTerm[name] = true
+	}
+
+	cfg := config.Config{ChromeProfileDir: t.TempDir()}
+	sup := New(cfg, nil)
+	sup.startProc = h.start
+	sup.lookPath = func(s string) (string, error) { return s, nil }
+	sup.startupDelay = time.Millisecond
+	sup.stopGrace = 45 * time.Millisecond
+
+	if err := sup.Start(ctx); err != nil {
+		t.Fatalf("Start() error: %v", err)
+	}
+
+	start := time.Now()
+	if err := sup.Stop(ctx); err != nil {
+		t.Fatalf("Stop() error: %v", err)
+	}
+	elapsed := time.Since(start)
+	// Sequential 5 * 45ms would take >= 225ms; concurrent stop should finish around 1x stopGrace.
+	if elapsed >= 150*time.Millisecond {
+		t.Fatalf("Stop() took %v across 5 SIGTERM-ignoring children; expected concurrent stop (~45ms, <150ms)", elapsed)
+	}
+
+	for _, name := range []string{"xvfb", "fluxbox", "x11vnc", "websockify", "chrome"} {
+		fp := h.lastProc(name)
+		if fp == nil || !fp.killed {
+			t.Errorf("expected %s to be SIGKILLed cleanly", name)
+		}
+	}
+}
