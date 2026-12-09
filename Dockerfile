@@ -40,7 +40,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 
 RUN groupadd -g 1000 feedback \
     && useradd -u 1000 -g feedback -m -d /home/feedback -s /bin/sh feedback \
-    && mkdir -p /data/chrome-profile /data/media \
+    && mkdir -p /data/chrome-profile /data/media /tmp/.X11-unix \
+    && chmod 1777 /tmp/.X11-unix \
     && chown -R feedback:feedback /data /home/feedback
 
 COPY --from=build /out/feedback /usr/local/bin/feedback

@@ -1189,3 +1189,45 @@ func TestSchedulerMidVisitVNCInterruptsWaitNetworkQuiet(t *testing.T) {
 		t.Error("expected capture tab closed after VNC interruption")
 	}
 }
+
+func TestSchedulerClearVNCGraceSuppressesDelayedDisconnect(t *testing.T) {
+	ctx := context.Background()
+	st := openCaptureTestStore(t)
+	reg := all.NewDefaultRegistry()
+	br := &mockBrowser{}
+
+	opts := fastTestOptions()
+	opts.VNCGracePeriod = 30 * time.Second
+	sched := NewScheduler(st, reg, br, nil, nil, opts)
+
+	now := time.Date(2026, 12, 9, 5, 0, 0, 0, time.UTC)
+	var mu sync.Mutex
+	sched.nowFn = func() time.Time {
+		mu.Lock()
+		defer mu.Unlock()
+		return now
+	}
+	advance := func(d time.Duration) {
+		mu.Lock()
+		now = now.Add(d)
+		mu.Unlock()
+	}
+
+	sched.VNCConnected()
+	sched.ClearVNCGrace()
+	advance(150 * time.Millisecond)
+	sched.VNCDisconnected()
+
+	if sched.IsPaused(ctx) {
+		t.Fatalf("expected IsPaused=false when VNCDisconnected completes shortly after ClearVNCGrace")
+	}
+
+	// Opening a new VNC session after ClearVNCGrace resets suppression so disconnect grace works again.
+	advance(1 * time.Second)
+	sched.VNCConnected()
+	advance(500 * time.Millisecond)
+	sched.VNCDisconnected()
+	if !sched.IsPaused(ctx) {
+		t.Fatalf("expected IsPaused=true after fresh VNCConnected/VNCDisconnected cycle")
+	}
+}

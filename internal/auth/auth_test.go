@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"golang.org/x/crypto/bcrypt"
@@ -331,5 +332,47 @@ func TestFeedTokenAndSameOriginWebSocket(t *testing.T) {
 				t.Fatalf("SameOriginWebSocket(host=%q, origin=%q) = %v, want %v", tc.host, tc.origin, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestSetupPasswordConcurrentAtomicity(t *testing.T) {
+	ctx := context.Background()
+	st := openAuthStore(t)
+	mgr, err := NewManager(st, config.Config{})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+
+	const workers = 8
+	start := make(chan struct{})
+	errs := make(chan error, workers)
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			errs <- mgr.SetupPassword(ctx, "concurrent-pw-"+strings.Repeat("x", idx+1))
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	close(errs)
+
+	var successes, alreadyComplete, unexpected int
+	for err := range errs {
+		switch {
+		case err == nil:
+			successes++
+		case err == ErrSetupAlreadyComplete:
+			alreadyComplete++
+		default:
+			unexpected++
+			t.Errorf("unexpected error from SetupPassword: %v", err)
+		}
+	}
+	if successes != 1 || alreadyComplete != workers-1 || unexpected != 0 {
+		t.Fatalf("concurrent SetupPassword results: successes=%d alreadyComplete=%d unexpected=%d, want (1, %d, 0)",
+			successes, alreadyComplete, unexpected, workers-1)
 	}
 }

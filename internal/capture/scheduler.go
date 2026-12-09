@@ -21,10 +21,11 @@ import (
 )
 
 const (
-	globalPausedSettingKey = "global_paused"
-	domFallbackWarning     = "using DOM fallback: no JSON payloads matched"
-	defaultNetworkQuietFor = 500 * time.Millisecond
-	defaultNetworkMaxWait  = 15 * time.Second
+	globalPausedSettingKey     = "global_paused"
+	domFallbackWarning         = "using DOM fallback: no JSON payloads matched"
+	defaultNetworkQuietFor     = 500 * time.Millisecond
+	defaultNetworkMaxWait      = 15 * time.Second
+	defaultGraceSuppressWindow = 5 * time.Second
 )
 
 var errVNCPaused = errors.New("capture paused while browser view is open")
@@ -57,11 +58,12 @@ type Scheduler struct {
 	capturing    atomic.Bool
 	globalPaused atomic.Bool
 
-	pauseMu           sync.Mutex
-	vncDisconnectedAt time.Time
-	vncWakeCh         chan struct{}
-	nextCancelID      uint64
-	visitCancels      map[uint64]context.CancelFunc
+	pauseMu              sync.Mutex
+	vncDisconnectedAt    time.Time
+	graceSuppressedUntil time.Time
+	vncWakeCh            chan struct{}
+	nextCancelID         uint64
+	visitCancels         map[uint64]context.CancelFunc
 
 	captureMu sync.Mutex
 
@@ -125,6 +127,7 @@ func (s *Scheduler) VNCConnected() {
 	s.pauseMu.Lock()
 	s.activeVNC.Add(1)
 	s.vncDisconnectedAt = time.Time{}
+	s.graceSuppressedUntil = time.Time{}
 	if s.vncWakeCh != nil {
 		close(s.vncWakeCh)
 		s.vncWakeCh = make(chan struct{})
@@ -141,7 +144,10 @@ func (s *Scheduler) VNCDisconnected() {
 	s.pauseMu.Lock()
 	if s.activeVNC.Load() > 0 {
 		if s.activeVNC.Add(-1) == 0 {
-			s.vncDisconnectedAt = s.now()
+			now := s.now()
+			if s.graceSuppressedUntil.IsZero() || !now.Before(s.graceSuppressedUntil) {
+				s.vncDisconnectedAt = now
+			}
 		}
 	}
 	s.pauseMu.Unlock()
@@ -156,6 +162,7 @@ func (s *Scheduler) ActiveVNC() int64 {
 func (s *Scheduler) ClearVNCGrace() {
 	s.pauseMu.Lock()
 	s.vncDisconnectedAt = time.Time{}
+	s.graceSuppressedUntil = s.now().Add(defaultGraceSuppressWindow)
 	s.pauseMu.Unlock()
 }
 

@@ -6,9 +6,12 @@ import (
 	"errors"
 	"io"
 	"io/fs"
+	"log"
+	"mime"
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -31,12 +34,13 @@ import (
 )
 
 const (
-	maxJSONBodyBytes   = 1 << 20
-	loginRateWindow    = 5 * time.Minute
-	loginRateMaxErrors = 5
-	defaultFeedLimit   = 100
-	maxFeedLimit       = 500
-	defaultEventsLimit = 50
+	maxJSONBodyBytes    = 1 << 20
+	loginRateWindow     = 5 * time.Minute
+	loginRateMaxErrors  = 5
+	loginRateMaxEntries = 2048
+	defaultFeedLimit    = 100
+	maxFeedLimit        = 500
+	defaultEventsLimit  = 50
 )
 
 // Supervisor abstracts process supervision operations needed by the HTTP server.
@@ -79,7 +83,11 @@ type Server struct {
 func New(deps Deps) http.Handler {
 	authMgr := deps.Auth
 	if authMgr == nil && deps.Store != nil {
-		authMgr, _ = auth.NewManager(deps.Store, deps.Config)
+		var authErr error
+		authMgr, authErr = auth.NewManager(deps.Store, deps.Config)
+		if authErr != nil {
+			log.Printf("server: init auth manager: %v", authErr)
+		}
 	}
 	reg := deps.Registry
 	if reg == nil {
@@ -94,7 +102,10 @@ func New(deps Deps) http.Handler {
 	if err != nil {
 		panic("load embedded static FS: " + err.Error())
 	}
-	vncProxy, _ := newVNCHTTPProxy(deps.Config.VNCUpstream)
+	vncProxy, vncErr := newVNCHTTPProxy(deps.Config.VNCUpstream)
+	if vncErr != nil {
+		log.Printf("server: init vnc proxy: %v", vncErr)
+	}
 
 	s := &Server{
 		cfg:          deps.Config,
@@ -119,10 +130,10 @@ func (s *Server) registerRoutes() {
 	// Public routes (no session auth).
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
 	s.mux.HandleFunc("GET /setup", s.handleSetupPage)
-	s.mux.HandleFunc("POST /api/auth/setup", s.handleSetupAPI)
+	s.mux.Handle("POST /api/auth/setup", s.requireSameOriginAPI(http.HandlerFunc(s.handleSetupAPI)))
 	s.mux.HandleFunc("GET /login", s.handleLoginPage)
-	s.mux.HandleFunc("POST /api/auth/login", s.handleLoginAPI)
-	s.mux.HandleFunc("POST /api/auth/logout", s.handleLogoutAPI)
+	s.mux.Handle("POST /api/auth/login", s.requireSameOriginAPI(http.HandlerFunc(s.handleLoginAPI)))
+	s.mux.Handle("POST /api/auth/logout", s.requireSameOriginAPI(http.HandlerFunc(s.handleLogoutAPI)))
 	s.mux.Handle("GET /static/{file...}", s.staticServer)
 
 	// Token-gated feed & media routes (constant-time token check, 404 on mismatch).
@@ -143,28 +154,85 @@ func (s *Server) registerRoutes() {
 		}
 		return s.auth.RequireSession(fn)
 	}
+	protectMutate := func(fn http.HandlerFunc) http.Handler {
+		h := s.requireSameOriginAPI(fn)
+		if s.auth == nil {
+			return h
+		}
+		return s.auth.RequireSession(h)
+	}
 
 	s.mux.Handle("GET /{$}", protect(s.handleDashboardPage))
 	s.mux.Handle("GET /browser", protect(s.handleBrowserPage))
 	s.mux.Handle("GET /debug", protect(s.handleDebugPage))
 
 	s.mux.Handle("GET /api/status", protect(s.handleStatusAPI))
-	s.mux.Handle("PATCH /api/platforms/{platform}", protect(s.handlePatchPlatform))
+	s.mux.Handle("PATCH /api/platforms/{platform}", protectMutate(s.handlePatchPlatform))
 	s.mux.Handle("GET /api/sources", protect(s.handleListSources))
-	s.mux.Handle("POST /api/sources", protect(s.handleCreateSource))
-	s.mux.Handle("PATCH /api/sources/{id}", protect(s.handlePatchSource))
-	s.mux.Handle("DELETE /api/sources/{id}", protect(s.handleDeleteSource))
-	s.mux.Handle("POST /api/sources/{id}/capture", protect(s.handleCaptureSource))
-	s.mux.Handle("POST /api/pause", protect(s.handlePause))
-	s.mux.Handle("POST /api/resume-vnc", protect(s.handleResumeVNC))
-	s.mux.Handle("POST /api/token/rotate", protect(s.handleRotateToken))
-	s.mux.Handle("POST /api/chrome/recycle", protect(s.handleRecycleChrome))
-	s.mux.Handle("POST /api/browser/open", protect(s.handleBrowserOpen))
+	s.mux.Handle("POST /api/sources", protectMutate(s.handleCreateSource))
+	s.mux.Handle("PATCH /api/sources/{id}", protectMutate(s.handlePatchSource))
+	s.mux.Handle("DELETE /api/sources/{id}", protectMutate(s.handleDeleteSource))
+	s.mux.Handle("POST /api/sources/{id}/capture", protectMutate(s.handleCaptureSource))
+	s.mux.Handle("POST /api/pause", protectMutate(s.handlePause))
+	s.mux.Handle("POST /api/resume-vnc", protectMutate(s.handleResumeVNC))
+	s.mux.Handle("POST /api/token/rotate", protectMutate(s.handleRotateToken))
+	s.mux.Handle("POST /api/chrome/recycle", protectMutate(s.handleRecycleChrome))
+	s.mux.Handle("POST /api/browser/open", protectMutate(s.handleBrowserOpen))
 	s.mux.Handle("GET /api/events", protect(s.handleListEvents))
 	s.mux.Handle("GET /api/samples/{source_id}", protect(s.handleListSamples))
 
 	s.mux.Handle("/vnc/", protect(s.handleVNCProxy))
 	s.mux.Handle("/vnc", protect(s.handleVNCProxy))
+}
+
+func (s *Server) sameOriginRequest(r *http.Request) bool {
+	if s.auth != nil {
+		return s.auth.SameOriginWebSocket(r)
+	}
+	var pub *url.URL
+	if raw := strings.TrimSpace(s.cfg.PublicURL); raw != "" {
+		if u, err := url.Parse(raw); err == nil && u.Host != "" {
+			pub = u
+		}
+	}
+	return auth.SameOriginRequest(r, pub)
+}
+
+func (s *Server) requireSameOriginAPI(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost, http.MethodPatch, http.MethodDelete, http.MethodPut:
+			if len(r.Header.Values("Origin")) > 0 && !s.sameOriginRequest(r) {
+				writeJSONError(w, http.StatusForbidden, "forbidden cross-origin request")
+				return
+			}
+			if len(r.Header.Values("Sec-Fetch-Site")) > 0 {
+				sfs := strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))
+				if !strings.EqualFold(sfs, "same-origin") && !strings.EqualFold(sfs, "none") {
+					writeJSONError(w, http.StatusForbidden, "forbidden cross-site request")
+					return
+				}
+			}
+			if !hasJSONContentType(r) && strings.TrimSpace(r.Header.Get("X-Feedback-Request")) != "1" {
+				writeJSONError(w, http.StatusForbidden, "forbidden CSRF check")
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func hasJSONContentType(r *http.Request) bool {
+	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
+	if ct == "" {
+		return false
+	}
+	mediaType, _, err := mime.ParseMediaType(ct)
+	if err == nil {
+		return mediaType == "application/json"
+	}
+	base, _, _ := strings.Cut(ct, ";")
+	return strings.EqualFold(strings.TrimSpace(base), "application/json")
 }
 
 func (s *Server) chromeOK(ctx context.Context) bool {
@@ -263,6 +331,10 @@ func (s *Server) handleLoginPage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSetupAPI(w http.ResponseWriter, r *http.Request) {
+	if s.auth == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "auth manager not available")
+		return
+	}
 	var body struct {
 		Password string `json:"password"`
 	}
@@ -289,6 +361,10 @@ func (s *Server) handleSetupAPI(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLoginAPI(w http.ResponseWriter, r *http.Request) {
+	if s.auth == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "auth manager not available")
+		return
+	}
 	ip := clientIP(r)
 	if s.loginLimiter.isBlocked(ip) {
 		w.Header().Set("Retry-After", strconv.Itoa(int(loginRateWindow.Seconds())))
@@ -382,10 +458,14 @@ func (s *Server) handleStatusAPI(w http.ResponseWriter, r *http.Request) {
 		sources = []model.Source{}
 	}
 
-	token, err := s.auth.FeedToken(ctx)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "failed to load feed token")
-		return
+	var token string
+	if s.auth != nil {
+		var terr error
+		token, terr = s.auth.FeedToken(ctx)
+		if terr != nil {
+			writeJSONError(w, http.StatusInternalServerError, "failed to load feed token")
+			return
+		}
 	}
 
 	var activeVNC int64
@@ -723,6 +803,10 @@ func (s *Server) handlePause(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "paused boolean is required")
 		return
 	}
+	if s.scheduler == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "scheduler not available")
+		return
+	}
 	if err := s.scheduler.SetGlobalPaused(r.Context(), *body.Paused); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "failed to persist pause setting")
 		return
@@ -751,6 +835,10 @@ func (s *Server) handleResumeVNC(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleRotateToken(w http.ResponseWriter, r *http.Request) {
+	if s.auth == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "auth manager not available")
+		return
+	}
 	tok, err := s.auth.RotateFeedToken(r.Context())
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "failed to rotate feed token")
@@ -762,6 +850,10 @@ func (s *Server) handleRotateToken(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleRecycleChrome(w http.ResponseWriter, r *http.Request) {
 	if s.supervisor == nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "supervisor not available")
+		return
+	}
+	if s.scheduler != nil && s.scheduler.IsBusy() {
+		writeJSONError(w, http.StatusConflict, "chrome recycle unavailable while browser view or capture is active")
 		return
 	}
 	if err := s.supervisor.RecycleChrome(r.Context()); err != nil {
@@ -1232,6 +1324,9 @@ func slugify(title, fallback string) string {
 	if res == "" {
 		res = "source"
 	}
+	if res == "all" || res == "status" {
+		res = "feed-" + res
+	}
 	return res
 }
 
@@ -1271,18 +1366,66 @@ func platformDisplayName(p string) string {
 	}
 }
 
+func isTrustedProxyAddr(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	if !addr.IsValid() {
+		return false
+	}
+	if addr.IsLoopback() {
+		return true
+	}
+	if addr.Is4() {
+		b := addr.As4()
+		if b[0] == 10 {
+			return true
+		}
+		if b[0] == 172 && b[1] >= 16 && b[1] <= 31 {
+			return true
+		}
+		if b[0] == 192 && b[1] == 168 {
+			return true
+		}
+	}
+	return false
+}
+
 func clientIP(r *http.Request) string {
 	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
 	if err != nil {
 		host = strings.TrimSpace(r.RemoteAddr)
+		host = strings.TrimPrefix(host, "[")
+		host = strings.TrimSuffix(host, "]")
 	}
-	if parsed := net.ParseIP(host); parsed != nil && parsed.IsLoopback() {
-		if xff := strings.TrimSpace(r.Header.Get("X-Forwarded-For")); xff != "" {
-			first := strings.TrimSpace(strings.Split(xff, ",")[0])
-			if first != "" {
-				return first
+	remoteAddr, parseErr := netip.ParseAddr(host)
+	if parseErr == nil {
+		remoteAddr = remoteAddr.Unmap()
+		if isTrustedProxyAddr(remoteAddr) {
+			if xffValues := r.Header.Values("X-Forwarded-For"); len(xffValues) > 0 {
+				parts := strings.Split(strings.Join(xffValues, ","), ",")
+				var rightmostValid netip.Addr
+				for i := len(parts) - 1; i >= 0; i-- {
+					cand := strings.TrimSpace(parts[i])
+					if cand == "" {
+						continue
+					}
+					addr, err := netip.ParseAddr(cand)
+					if err != nil {
+						continue
+					}
+					addr = addr.Unmap()
+					if !rightmostValid.IsValid() {
+						rightmostValid = addr
+					}
+					if !isTrustedProxyAddr(addr) {
+						return addr.String()
+					}
+				}
+				if rightmostValid.IsValid() {
+					return rightmostValid.String()
+				}
 			}
 		}
+		return remoteAddr.String()
 	}
 	if host == "" {
 		return "unknown"
@@ -1293,12 +1436,15 @@ func clientIP(r *http.Request) string {
 type loginAttempt struct {
 	failures    int
 	windowStart time.Time
+	seq         uint64
 }
 
 type loginRateLimiter struct {
 	mu          sync.Mutex
 	window      time.Duration
 	maxFailures int
+	maxEntries  int
+	nextSeq     uint64
 	attempts    map[string]loginAttempt
 }
 
@@ -1306,6 +1452,7 @@ func newLoginRateLimiter(window time.Duration, maxFailures int) *loginRateLimite
 	return &loginRateLimiter{
 		window:      window,
 		maxFailures: maxFailures,
+		maxEntries:  loginRateMaxEntries,
 		attempts:    make(map[string]loginAttempt),
 	}
 }
@@ -1331,21 +1478,44 @@ func (l *loginRateLimiter) recordFailure(ip string) {
 	defer l.mu.Unlock()
 
 	now := time.Now()
-	if len(l.attempts) > 1024 {
+	l.nextSeq++
+	seq := l.nextSeq
+
+	if a, ok := l.attempts[ip]; ok {
+		if now.Sub(a.windowStart) > l.window {
+			l.attempts[ip] = loginAttempt{failures: 1, windowStart: now, seq: seq}
+			return
+		}
+		a.failures++
+		l.attempts[ip] = a
+		return
+	}
+
+	if l.maxEntries > 0 && len(l.attempts) >= l.maxEntries {
 		for k, v := range l.attempts {
 			if now.Sub(v.windowStart) > l.window {
 				delete(l.attempts, k)
 			}
 		}
+		for len(l.attempts) >= l.maxEntries {
+			var oldestKey string
+			var oldestEntry loginAttempt
+			hasOldest := false
+			for k, v := range l.attempts {
+				if !hasOldest || v.windowStart.Before(oldestEntry.windowStart) || (v.windowStart.Equal(oldestEntry.windowStart) && v.seq < oldestEntry.seq) {
+					oldestKey = k
+					oldestEntry = v
+					hasOldest = true
+				}
+			}
+			if !hasOldest {
+				break
+			}
+			delete(l.attempts, oldestKey)
+		}
 	}
 
-	a, ok := l.attempts[ip]
-	if !ok || now.Sub(a.windowStart) > l.window {
-		l.attempts[ip] = loginAttempt{failures: 1, windowStart: now}
-		return
-	}
-	a.failures++
-	l.attempts[ip] = a
+	l.attempts[ip] = loginAttempt{failures: 1, windowStart: now, seq: seq}
 }
 
 func (l *loginRateLimiter) reset(ip string) {

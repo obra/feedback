@@ -5,6 +5,7 @@ services:
       args:
         FEEDBACK_COMMIT: ${FEEDBACK_COMMIT:-}
     shm_size: "2gb"
+    security_opt: ["seccomp:unconfined"]
     ports:
       - "0.0.0.0:${FEEDBACK_PORT:-8090}:8090"
     environment:

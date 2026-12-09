@@ -59,8 +59,13 @@
   };
 
   async function api(path, options) {
-    const opts = Object.assign({ headers: {} }, options || {});
-    if (opts.body && typeof opts.body !== "string") {
+    const opts = Object.assign({}, options || {});
+    opts.headers = Object.assign({}, opts.headers || {});
+    const method = String(opts.method || "GET").toUpperCase();
+    if (method === "POST" || method === "PATCH" || method === "DELETE") {
+      opts.headers["X-Feedback-Request"] = "1";
+    }
+    if (opts.body !== undefined && opts.body !== null && typeof opts.body !== "string") {
       opts.headers["Content-Type"] = "application/json";
       opts.body = JSON.stringify(opts.body);
     }

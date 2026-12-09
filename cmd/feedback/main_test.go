@@ -3,13 +3,16 @@ package main
 import (
 	"bytes"
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/obra/feedback/internal/auth"
 	"github.com/obra/feedback/internal/config"
 	"github.com/obra/feedback/internal/db"
@@ -145,4 +148,89 @@ func TestCLIServeGracefulShutdown(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("serve exit code = %d, stderr = %s", code, stderr.String())
 	}
+}
+
+func TestCLIServeBaseContextClosesActiveWebSocketOnShutdown(t *testing.T) {
+	upgrader := websocket.Upgrader{
+		Subprotocols: []string{"binary"},
+		CheckOrigin:  func(r *http.Request) bool { return true },
+	}
+	var upstreamClosed atomic.Bool
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/websockify" {
+			http.NotFound(w, r)
+			return
+		}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer func() {
+			upstreamClosed.Store(true)
+			_ = conn.Close()
+		}()
+		for {
+			if _, _, err := conn.ReadMessage(); err != nil {
+				return
+			}
+		}
+	}))
+	defer upstream.Close()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen ephemeral: %v", err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+
+	tmp := t.TempDir()
+	t.Setenv("FEEDBACK_ADDR", addr)
+	t.Setenv("FEEDBACK_DB_PATH", filepath.Join(tmp, "feedback.db"))
+	t.Setenv("FEEDBACK_MEDIA_DIR", filepath.Join(tmp, "media"))
+	t.Setenv("FEEDBACK_NO_SUPERVISOR", "true")
+	t.Setenv("FEEDBACK_AUTH_DISABLED", "true")
+	t.Setenv("FEEDBACK_VNC_UPSTREAM", upstream.URL)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	doneCh := make(chan int, 1)
+	var stdout, stderr bytes.Buffer
+	go func() {
+		doneCh <- run(ctx, []string{"serve"}, strings.NewReader(""), &stdout, &stderr)
+	}()
+
+	var wsConn *websocket.Conn
+	dialer := websocket.Dialer{Subprotocols: []string{"binary"}}
+	headers := http.Header{"Origin": []string{"http://" + addr}}
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		c, resp, err := dialer.Dial("ws://"+addr+"/vnc/websockify", headers)
+		if resp != nil && resp.Body != nil {
+			_ = resp.Body.Close()
+		}
+		if err == nil {
+			wsConn = c
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if wsConn == nil {
+		cancel()
+		<-doneCh
+		t.Fatalf("failed to connect websocket to %s", addr)
+	}
+	defer func() { _ = wsConn.Close() }()
+
+	cancel()
+	_ = wsConn.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+	_, _, readErr := wsConn.ReadMessage()
+	if readErr == nil {
+		t.Fatalf("expected active VNC websocket to close promptly when serve context cancelled")
+	}
+	if netErr, ok := readErr.(net.Error); ok && netErr.Timeout() {
+		t.Fatalf("timed out waiting for active VNC websocket close on serve context cancellation (missing BaseContext)")
+	}
+	<-doneCh
 }

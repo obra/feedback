@@ -1,9 +1,11 @@
 package supervisor
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
@@ -33,6 +35,9 @@ const (
 	defaultRecyclePause     = 2 * time.Second
 	defaultBusyPollInterval = 2 * time.Second
 	stableResetWindow       = 30 * time.Second
+	defaultX11LockPath      = "/tmp/.X99-lock"
+	defaultX11SocketPath    = "/tmp/.X11-unix/X99"
+	defaultX11WaitTimeout   = 2 * time.Second
 )
 
 // ProcessSpec describes a managed child process and its command line and environment.
@@ -51,11 +56,20 @@ type Process interface {
 }
 
 type execProcess struct {
-	cmd *exec.Cmd
+	cmd    *exec.Cmd
+	stdout *linePrefixWriter
+	stderr *linePrefixWriter
 }
 
 func (p *execProcess) Wait() error {
-	return p.cmd.Wait()
+	err := p.cmd.Wait()
+	if p.stdout != nil {
+		p.stdout.Flush()
+	}
+	if p.stderr != nil {
+		p.stderr.Flush()
+	}
+	return err
 }
 
 func (p *execProcess) Signal(sig os.Signal) error {
@@ -88,7 +102,12 @@ type Supervisor struct {
 	recyclePause     time.Duration
 	recycleInterval  time.Duration
 	busyPollInterval time.Duration
+	logWriter        io.Writer
+	x11LockPath      string
+	x11SocketPath    string
+	x11WaitTimeout   time.Duration
 
+	logMu     sync.Mutex
 	mu        sync.Mutex
 	state     string
 	started   bool
@@ -112,10 +131,9 @@ func New(cfg config.Config, busyFn func() bool) *Supervisor {
 		recInt = time.Duration(cfg.ChromeRecycleHours) * time.Hour
 	}
 	cdpClient := cdp.NewClient(cfg.ChromeCDPURL)
-	return &Supervisor{
+	s := &Supervisor{
 		cfg:              cfg,
 		busyFn:           busyFn,
-		startProc:        defaultStartProcess,
 		lookPath:         exec.LookPath,
 		healthCheck:      cdpClient.HealthCheck,
 		startupDelay:     defaultStartupDelay,
@@ -125,9 +143,15 @@ func New(cfg config.Config, busyFn func() bool) *Supervisor {
 		recyclePause:     defaultRecyclePause,
 		recycleInterval:  recInt,
 		busyPollInterval: defaultBusyPollInterval,
+		logWriter:        os.Stderr,
+		x11LockPath:      defaultX11LockPath,
+		x11SocketPath:    defaultX11SocketPath,
+		x11WaitTimeout:   defaultX11WaitTimeout,
 		state:            initialState,
 		children:         make(map[string]*managedChild),
 	}
+	s.startProc = s.defaultStartProcess
+	return s
 }
 
 // State returns the supervisor's current lifecycle state.
@@ -234,7 +258,10 @@ func (s *Supervisor) Start(ctx context.Context) error {
 		}
 
 		var beforeStart func()
-		if spec.Name == "chrome" {
+		switch spec.Name {
+		case "xvfb":
+			beforeStart = s.cleanX11Locks
+		case "chrome":
 			beforeStart = s.cleanChromeLocks
 		}
 		if beforeStart != nil {
@@ -243,14 +270,17 @@ func (s *Supervisor) Start(ctx context.Context) error {
 
 		proc, err := s.startProc(spec)
 		if err != nil {
+			s.logLine(spec.Name, fmt.Sprintf("launch error: %v", err))
 			_ = s.Stop(context.Background())
 			return fmt.Errorf("start %s: %w", spec.Name, err)
 		}
 
+		childName := spec.Name
 		mc := &managedChild{
 			spec:        spec,
 			startProc:   s.startProc,
 			beforeStart: beforeStart,
+			logFn:       func(msg string) { s.logLine(childName, msg) },
 			backoffBase: s.backoffBase,
 			backoffMax:  s.backoffMax,
 			cmdCh:       make(chan childCmd, 4),
@@ -272,6 +302,17 @@ func (s *Supervisor) Start(ctx context.Context) error {
 			defer s.childWg.Done()
 			m.supervise(p)
 		}(mc, proc)
+
+		if spec.Name == "xvfb" {
+			if _, isReal := proc.(*execProcess); isReal {
+				if err := s.waitForX11Socket(ctx); err != nil {
+					return err
+				}
+				if s.isStopping() {
+					return nil
+				}
+			}
+		}
 
 		if i < len(specs)-1 && s.startupDelay > 0 {
 			timer := time.NewTimer(s.startupDelay)
@@ -343,25 +384,56 @@ func (s *Supervisor) Stop(ctx context.Context) error {
 
 	s.bgWg.Wait()
 
-	if deadline, ok := ctx.Deadline(); ok {
-		rem := time.Until(deadline)
-		if rem <= 0 {
-			grace = time.Nanosecond
-		} else if rem < grace {
-			grace = rem
+	effectiveGrace := func() time.Duration {
+		g := grace
+		if deadline, ok := ctx.Deadline(); ok {
+			rem := time.Until(deadline)
+			if rem <= 0 {
+				return time.Nanosecond
+			}
+			if rem < g {
+				return rem
+			}
+		}
+		return g
+	}
+
+	// Stop Chrome first while Xvfb is still alive so the profile flushes cleanly.
+	if chrome, ok := children["chrome"]; ok && chrome != nil {
+		delete(children, "chrome")
+		chromeDone := make(chan struct{})
+		go func() {
+			_ = chrome.send(childCmd{kind: cmdStop, grace: effectiveGrace()})
+			<-chrome.stoppedCh
+			close(chromeDone)
+		}()
+		select {
+		case <-chromeDone:
+		case <-ctx.Done():
+			for _, mc := range children {
+				if mc != nil {
+					go func(child *managedChild) {
+						_ = child.send(childCmd{kind: cmdStop, grace: time.Nanosecond})
+					}(mc)
+				}
+			}
+			return ctx.Err()
 		}
 	}
 
 	var stopWg sync.WaitGroup
-	for _, mc := range children {
-		if mc == nil {
-			continue
+	if len(children) > 0 {
+		restGrace := effectiveGrace()
+		for _, mc := range children {
+			if mc == nil {
+				continue
+			}
+			stopWg.Add(1)
+			go func(child *managedChild) {
+				defer stopWg.Done()
+				_ = child.send(childCmd{kind: cmdStop, grace: restGrace})
+			}(mc)
 		}
-		stopWg.Add(1)
-		go func(child *managedChild) {
-			defer stopWg.Done()
-			_ = child.send(childCmd{kind: cmdStop, grace: grace})
-		}(mc)
 	}
 
 	doneCh := make(chan struct{})
@@ -535,6 +607,121 @@ func (s *Supervisor) cleanChromeLocks() {
 	}
 }
 
+func (s *Supervisor) cleanX11Locks() {
+	s.mu.Lock()
+	lockPath := s.x11LockPath
+	sockPath := s.x11SocketPath
+	s.mu.Unlock()
+
+	for _, p := range []string{lockPath, sockPath} {
+		if strings.TrimSpace(p) == "" {
+			continue
+		}
+		if err := os.Remove(p); err != nil && !errors.Is(err, os.ErrNotExist) {
+			s.logLine("xvfb", fmt.Sprintf("remove stale X11 file %s: %v", p, err))
+		}
+	}
+}
+
+func (s *Supervisor) isStopping() bool {
+	s.mu.Lock()
+	stopCh := s.stopCh
+	started := s.started
+	s.mu.Unlock()
+	if !started {
+		return true
+	}
+	select {
+	case <-stopCh:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *Supervisor) waitForX11Socket(ctx context.Context) error {
+	s.mu.Lock()
+	sockPath := strings.TrimSpace(s.x11SocketPath)
+	timeout := s.x11WaitTimeout
+	stopCh := s.stopCh
+	s.mu.Unlock()
+
+	if sockPath == "" || timeout <= 0 {
+		return nil
+	}
+	deadline := time.Now().Add(timeout)
+	for {
+		if _, err := os.Stat(sockPath); err == nil {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			s.logLine("xvfb", fmt.Sprintf("timed out waiting for X11 socket %s after %v", sockPath, timeout))
+			return nil
+		}
+		timer := time.NewTimer(20 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			_ = s.Stop(context.Background())
+			return ctx.Err()
+		case <-stopCh:
+			timer.Stop()
+			return nil
+		case <-timer.C:
+		}
+	}
+}
+
+func (s *Supervisor) logLine(name, line string) {
+	s.mu.Lock()
+	w := s.logWriter
+	s.mu.Unlock()
+	if w == nil {
+		return
+	}
+	s.logMu.Lock()
+	defer s.logMu.Unlock()
+	_, _ = fmt.Fprintf(w, "[supervisor:%s] %s\n", name, line)
+}
+
+type linePrefixWriter struct {
+	mu   sync.Mutex
+	emit func(string)
+	buf  []byte
+}
+
+func (w *linePrefixWriter) Write(p []byte) (int, error) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.buf = append(w.buf, p...)
+	for {
+		idx := bytes.IndexByte(w.buf, '\n')
+		if idx < 0 {
+			break
+		}
+		line := strings.TrimSuffix(string(w.buf[:idx]), "\r")
+		w.emit(line)
+		w.buf = w.buf[idx+1:]
+	}
+	const maxPartialBytes = 16 * 1024
+	if len(w.buf) >= maxPartialBytes {
+		w.emit(string(w.buf))
+		w.buf = w.buf[:0]
+	}
+	return len(p), nil
+}
+
+func (w *linePrefixWriter) Flush() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if len(w.buf) == 0 {
+		return
+	}
+	line := strings.TrimSuffix(string(w.buf), "\r")
+	w.emit(line)
+	w.buf = w.buf[:0]
+}
+
 func extractPortOrDefault(rawURL, defPort string) string {
 	u, err := url.Parse(strings.TrimSpace(rawURL))
 	if err == nil && u.Port() != "" {
@@ -543,15 +730,22 @@ func extractPortOrDefault(rawURL, defPort string) string {
 	return defPort
 }
 
-func defaultStartProcess(spec ProcessSpec) (Process, error) {
+func (s *Supervisor) defaultStartProcess(spec ProcessSpec) (Process, error) {
 	cmd := exec.Command(spec.Path, spec.Args...)
 	if len(spec.Env) > 0 {
 		cmd.Env = mergeEnv(os.Environ(), spec.Env)
 	}
+	emit := func(line string) {
+		s.logLine(spec.Name, line)
+	}
+	outW := &linePrefixWriter{emit: emit}
+	errW := &linePrefixWriter{emit: emit}
+	cmd.Stdout = outW
+	cmd.Stderr = errW
 	if err := cmd.Start(); err != nil {
 		return nil, err
 	}
-	return &execProcess{cmd: cmd}, nil
+	return &execProcess{cmd: cmd, stdout: outW, stderr: errW}, nil
 }
 
 func mergeEnv(base, overrides []string) []string {
@@ -621,6 +815,7 @@ type managedChild struct {
 	spec        ProcessSpec
 	startProc   func(ProcessSpec) (Process, error)
 	beforeStart func()
+	logFn       func(string)
 	backoffBase time.Duration
 	backoffMax  time.Duration
 	cmdCh       chan childCmd
@@ -660,8 +855,11 @@ func (mc *managedChild) supervise(initial Process) {
 	for {
 		if curProc != nil {
 			select {
-			case <-waitDone:
+			case err := <-waitDone:
 				curProc = nil
+				if err != nil && mc.logFn != nil {
+					mc.logFn(fmt.Sprintf("exited: %v", err))
+				}
 				if time.Since(startedAt) >= stableResetWindow {
 					attempt = 0
 				}
@@ -745,6 +943,9 @@ func (mc *managedChild) launch() (Process, chan error, time.Time, error) {
 	}
 	p, err := mc.startProc(mc.spec)
 	if err != nil {
+		if mc.logFn != nil {
+			mc.logFn(fmt.Sprintf("launch error: %v", err))
+		}
 		return nil, nil, time.Time{}, err
 	}
 	return p, spawnWaiter(p), time.Now(), nil

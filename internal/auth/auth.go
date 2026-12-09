@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"golang.org/x/crypto/bcrypt"
@@ -45,6 +46,7 @@ type Manager struct {
 	cfg             config.Config
 	envPasswordHash string
 	publicURL       *url.URL
+	pwMu            sync.Mutex
 }
 
 // NewManager creates an auth Manager backed by store and cfg.
@@ -99,6 +101,9 @@ func (m *Manager) SetupRequired(ctx context.Context) (bool, error) {
 
 // SetupPassword sets the initial admin password on first run.
 func (m *Manager) SetupPassword(ctx context.Context, pw string) error {
+	m.pwMu.Lock()
+	defer m.pwMu.Unlock()
+
 	req, err := m.SetupRequired(ctx)
 	if err != nil {
 		return err
@@ -118,6 +123,9 @@ func (m *Manager) SetupPassword(ctx context.Context, pw string) error {
 
 // ResetPassword replaces the stored admin password hash and rotates session_secret to invalidate old cookies.
 func (m *Manager) ResetPassword(ctx context.Context, pw string) error {
+	m.pwMu.Lock()
+	defer m.pwMu.Unlock()
+
 	if err := validatePasswordLength(pw); err != nil {
 		return err
 	}
@@ -310,6 +318,15 @@ func (m *Manager) ValidFeedToken(ctx context.Context, token string) bool {
 
 // SameOriginWebSocket verifies that the request Origin header is present and matches r.Host or PublicURL.
 func (m *Manager) SameOriginWebSocket(r *http.Request) bool {
+	var pub *url.URL
+	if m != nil {
+		pub = m.publicURL
+	}
+	return SameOriginRequest(r, pub)
+}
+
+// SameOriginRequest verifies that the request Origin header is present and matches r.Host or publicURL.
+func SameOriginRequest(r *http.Request, publicURL *url.URL) bool {
 	origin := strings.TrimSpace(r.Header.Get("Origin"))
 	if origin == "" {
 		return false
@@ -319,8 +336,8 @@ func (m *Manager) SameOriginWebSocket(r *http.Request) bool {
 		return false
 	}
 
-	if m.publicURL != nil {
-		if strings.EqualFold(u.Scheme, m.publicURL.Scheme) && hostsMatch(u.Scheme, u.Host, m.publicURL.Host) {
+	if publicURL != nil {
+		if strings.EqualFold(u.Scheme, publicURL.Scheme) && hostsMatch(u.Scheme, u.Host, publicURL.Host) {
 			return true
 		}
 	}

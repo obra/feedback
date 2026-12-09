@@ -40,8 +40,12 @@ func newVNCHTTPProxy(upstreamRaw string) (*httputil.ReverseProxy, error) {
 }
 
 func (s *Server) handleVNCProxy(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == "/vnc" {
-		http.Redirect(w, r, "/vnc/", http.StatusSeeOther)
+	if (r.URL.Path == "/vnc" || r.URL.Path == "/vnc/") && !websocket.IsWebSocketUpgrade(r) {
+		target := "/vnc/vnc.html"
+		if r.URL.RawQuery != "" {
+			target += "?" + r.URL.RawQuery
+		}
+		http.Redirect(w, r, target, http.StatusSeeOther)
 		return
 	}
 
@@ -58,7 +62,7 @@ func (s *Server) handleVNCProxy(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleVNCWebSocket(w http.ResponseWriter, r *http.Request) {
-	if !s.auth.SameOriginWebSocket(r) {
+	if !s.sameOriginRequest(r) {
 		writeJSONError(w, http.StatusForbidden, "forbidden websocket origin")
 		return
 	}

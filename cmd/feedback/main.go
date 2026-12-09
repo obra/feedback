@@ -154,7 +154,9 @@ func runServe(ctx context.Context, stdout, stderr io.Writer) error {
 		sched.Stop()
 		pruneWg.Wait()
 		if !cfg.NoSupervisor {
-			_ = sup.Stop(context.Background())
+			supCtx, supCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			_ = sup.Stop(supCtx)
+			supCancel()
 		}
 		return fmt.Errorf("listen %s: %w", cfg.Addr, err)
 	}
@@ -162,6 +164,7 @@ func runServe(ctx context.Context, stdout, stderr io.Writer) error {
 	srv := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           handler,
+		BaseContext:       func(net.Listener) context.Context { return ctx },
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
@@ -182,10 +185,10 @@ func runServe(ctx context.Context, stdout, stderr io.Writer) error {
 	case <-ctx.Done():
 	}
 
-	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer shutdownCancel()
+	httpShutdownCtx, httpShutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer httpShutdownCancel()
 
-	if err := srv.Shutdown(shutdownCtx); err != nil && serveErr == nil {
+	if err := srv.Shutdown(httpShutdownCtx); err != nil && serveErr == nil {
 		serveErr = fmt.Errorf("http shutdown: %w", err)
 	}
 	if serveErr == nil {
@@ -204,7 +207,9 @@ func runServe(ctx context.Context, stdout, stderr io.Writer) error {
 	pruneWg.Wait()
 
 	if !cfg.NoSupervisor {
-		if err := sup.Stop(shutdownCtx); err != nil && stderr != nil {
+		supStopCtx, supStopCancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer supStopCancel()
+		if err := sup.Stop(supStopCtx); err != nil && stderr != nil {
 			_, _ = fmt.Fprintf(stderr, "supervisor stop warning: %v\n", err)
 		}
 	}

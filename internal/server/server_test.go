@@ -10,6 +10,7 @@ import (
 	"image/color"
 	"image/png"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -91,11 +92,11 @@ func (t *stubTab) CapturedResponses(ctx context.Context) ([]cdp.CapturedResponse
 func (t *stubTab) Close(ctx context.Context) error { return nil }
 
 type stubBrowser struct {
-	mu           sync.Mutex
-	navigated    []string
-	navigateErr  error
-	healthErr    error
-	openTabFn    func(platform string) (cdp.TabSession, error)
+	mu          sync.Mutex
+	navigated   []string
+	navigateErr error
+	healthErr   error
+	openTabFn   func(platform string) (cdp.TabSession, error)
 }
 
 func (b *stubBrowser) HealthCheck(ctx context.Context) error { return b.healthErr }
@@ -215,6 +216,9 @@ func doJSONReq(t *testing.T, h http.Handler, method, target string, payload any,
 	req := httptest.NewRequest(method, target, body)
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if method == http.MethodPost || method == http.MethodPatch || method == http.MethodDelete {
+		req.Header.Set("X-Feedback-Request", "1")
 	}
 	if cookie != nil {
 		req.AddCookie(cookie)
@@ -427,6 +431,23 @@ func TestVNCProxyAuthSameOriginAndLifecycle(t *testing.T) {
 	_ = respHTTP.Body.Close()
 	if respHTTP.StatusCode != http.StatusOK || !strings.Contains(string(htmlBytes), "mock novnc") {
 		t.Fatalf("GET /vnc/vnc.html = (%d, %q)", respHTTP.StatusCode, string(htmlBytes))
+	}
+
+	// 2b. Authenticated GET /vnc/ redirects to /vnc/vnc.html (avoiding raw websockify directory listing).
+	noRedirClient := &http.Client{
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	reqVNCRoot, _ := http.NewRequest(http.MethodGet, ts.URL+"/vnc/", nil)
+	reqVNCRoot.AddCookie(cookie)
+	respVNCRoot, err := noRedirClient.Do(reqVNCRoot)
+	if err != nil {
+		t.Fatalf("authed GET /vnc/: %v", err)
+	}
+	_ = respVNCRoot.Body.Close()
+	if respVNCRoot.StatusCode != http.StatusSeeOther || respVNCRoot.Header.Get("Location") != "/vnc/vnc.html" {
+		t.Fatalf("GET /vnc/ = (%d, %q), want (303, /vnc/vnc.html)", respVNCRoot.StatusCode, respVNCRoot.Header.Get("Location"))
 	}
 
 	// 3. Cross-origin WebSocket upgrade to /vnc/websockify must return 403 Forbidden.
@@ -787,17 +808,17 @@ func TestTokenGatedFeedsMediaOPMLAndRotation(t *testing.T) {
 
 	// Self-reply part two!
 	savedReply, err := env.store.UpsertPost(ctx, model.Post{
-		Platform:       "x",
-		RemoteID:       "p2",
-		ConversationID: "p1",
-		InReplyToID:    "p1",
+		Platform:        "x",
+		RemoteID:        "p2",
+		ConversationID:  "p1",
+		InReplyToID:     "p1",
 		InReplyToAuthor: "alice",
-		AuthorHandle:   "alice",
-		AuthorName:     "Alice",
-		AuthorURL:      "https://x.com/alice",
-		BodyText:       "Part two of thread",
-		Permalink:      "https://x.com/alice/status/p2",
-		PublishedAt:    t0.Add(time.Minute),
+		AuthorHandle:    "alice",
+		AuthorName:      "Alice",
+		AuthorURL:       "https://x.com/alice",
+		BodyText:        "Part two of thread",
+		Permalink:       "https://x.com/alice/status/p2",
+		PublishedAt:     t0.Add(time.Minute),
 	})
 	if err != nil {
 		t.Fatalf("UpsertPost reply: %v", err)
@@ -1050,6 +1071,317 @@ func TestAuthDisabledMode(t *testing.T) {
 	recUnknown := doJSONReq(t, env.handler, http.MethodGet, "http://localhost:8090/does-not-exist", nil, nil)
 	if recUnknown.Code != http.StatusNotFound {
 		t.Fatalf("unknown path = %d, want 404", recUnknown.Code)
+	}
+}
+
+func TestMutatingAPICSRFProtection(t *testing.T) {
+	env := newTestEnv(t, func(c *config.Config) {
+		c.PublicURL = "https://magic-kingdom.trout-rigel.ts.net:8444"
+	})
+	cookie := setupAndLogin(t, env)
+
+	createdRes := doJSONReq(t, env.handler, http.MethodPost, "https://magic-kingdom.trout-rigel.ts.net:8444/api/sources", map[string]any{
+		"platform": "x",
+		"kind":     "search",
+		"title":    "CSRF Target",
+		"target":   "golang",
+	}, cookie)
+	if createdRes.Code != http.StatusCreated {
+		t.Fatalf("seed source failed: %d %s", createdRes.Code, createdRes.Body.String())
+	}
+	var created model.Source
+	if err := json.Unmarshal(createdRes.Body.Bytes(), &created); err != nil {
+		t.Fatalf("decode source: %v", err)
+	}
+
+	mutatingRoutes := []struct {
+		method string
+		path   string
+		body   string
+	}{
+		{http.MethodPost, "/api/pause", `{"paused":true}`},
+		{http.MethodPost, "/api/resume-vnc", ``},
+		{http.MethodPost, "/api/token/rotate", ``},
+		{http.MethodPost, "/api/chrome/recycle", ``},
+		{http.MethodPost, "/api/browser/open", `{"platform":"x"}`},
+		{http.MethodPost, "/api/sources", `{"platform":"x","kind":"search","title":"S","target":"go"}`},
+		{http.MethodPatch, "/api/sources/" + itoa64(created.ID), `{"title":"Renamed"}`},
+		{http.MethodPost, "/api/sources/" + itoa64(created.ID) + "/capture", ``},
+		{http.MethodDelete, "/api/sources/" + itoa64(created.ID), ``},
+		{http.MethodPatch, "/api/platforms/x", `{"enabled":true}`},
+		{http.MethodPost, "/api/auth/logout", ``},
+		{http.MethodPost, "/api/auth/login", `{"password":"wrong"}`},
+		{http.MethodPost, "/api/auth/setup", `{"password":"new-password"}`},
+	}
+
+	// 1. Cross-port Origin https://magic-kingdom.trout-rigel.ts.net against :8444 MUST fail 403.
+	for _, rt := range mutatingRoutes {
+		req := httptest.NewRequest(rt.method, "https://magic-kingdom.trout-rigel.ts.net:8444"+rt.path, strings.NewReader(rt.body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Feedback-Request", "1")
+		req.Header.Set("Origin", "https://magic-kingdom.trout-rigel.ts.net")
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		env.handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("cross-port Origin %s %s = %d, want 403 (body=%s)", rt.method, rt.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2. Content-Type: text/plain form-POST without X-Feedback-Request MUST fail 403.
+	for _, rt := range mutatingRoutes {
+		req := httptest.NewRequest(rt.method, "https://magic-kingdom.trout-rigel.ts.net:8444"+rt.path, strings.NewReader(rt.body))
+		req.Header.Set("Content-Type", "text/plain")
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		env.handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("text/plain %s %s = %d, want 403 (body=%s)", rt.method, rt.path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 3. Sec-Fetch-Site: cross-site / same-site MUST fail 403 even with matching Origin & JSON headers.
+	for _, sfs := range []string{"cross-site", "same-site"} {
+		req := httptest.NewRequest(http.MethodPost, "https://magic-kingdom.trout-rigel.ts.net:8444/api/pause", strings.NewReader(`{"paused":true}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Feedback-Request", "1")
+		req.Header.Set("Origin", "https://magic-kingdom.trout-rigel.ts.net:8444")
+		req.Header.Set("Sec-Fetch-Site", sfs)
+		req.AddCookie(cookie)
+		rec := httptest.NewRecorder()
+		env.handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("Sec-Fetch-Site=%q = %d, want 403", sfs, rec.Code)
+		}
+	}
+
+	// 4. Matching PublicURL Origin + Sec-Fetch-Site: same-origin + Content-Type: Application/JSON; charset=utf-8 succeeds.
+	reqGood := httptest.NewRequest(http.MethodPost, "https://magic-kingdom.trout-rigel.ts.net:8444/api/pause", strings.NewReader(`{"paused":true}`))
+	reqGood.Header.Set("Content-Type", "Application/JSON; charset=utf-8")
+	reqGood.Header.Set("Origin", "https://magic-kingdom.trout-rigel.ts.net:8444")
+	reqGood.Header.Set("Sec-Fetch-Site", "same-origin")
+	reqGood.AddCookie(cookie)
+	recGood := httptest.NewRecorder()
+	env.handler.ServeHTTP(recGood, reqGood)
+	if recGood.Code != http.StatusOK {
+		t.Fatalf("same-origin pause = %d, want 200 (body=%s)", recGood.Code, recGood.Body.String())
+	}
+
+	// 5. Embedded app.js includes X-Feedback-Request header on POST/PATCH/DELETE.
+	recJS := doJSONReq(t, env.handler, http.MethodGet, "http://localhost:8090/static/app.js", nil, cookie)
+	if recJS.Code != http.StatusOK || !strings.Contains(recJS.Body.String(), "X-Feedback-Request") {
+		t.Fatalf("app.js missing X-Feedback-Request header")
+	}
+}
+
+func TestLoginRateLimiterXFFTrustAndSpoofing(t *testing.T) {
+	env := newTestEnv(t)
+	_ = setupAndLogin(t, env)
+
+	postLogin := func(remoteAddr, xff, pw string) int {
+		req := httptest.NewRequest(http.MethodPost, "http://localhost:8090/api/auth/login", strings.NewReader(`{"password":"`+pw+`"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Feedback-Request", "1")
+		req.RemoteAddr = remoteAddr
+		if xff != "" {
+			req.Header.Set("X-Forwarded-For", xff)
+		}
+		rec := httptest.NewRecorder()
+		env.handler.ServeHTTP(rec, req)
+		return rec.Code
+	}
+
+	// 1. Docker bridge gateway (172.18.0.1) trusts XFF right-to-left, ignoring spoofed left IP 1.2.3.4 and using 100.64.0.5.
+	for i := 0; i < 5; i++ {
+		code := postLogin("172.18.0.1:41000", "1.2.3.4, 100.64.0.5", "wrong-pw")
+		if code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d from 100.64.0.5 via 172.18.0.1 = %d, want 401", i, code)
+		}
+	}
+	// Rotating spoofed leftmost IP while keeping 100.64.0.5 MUST still be rate-limited (429).
+	if code := postLogin("172.18.0.1:41001", "9.9.9.9, 100.64.0.5", "wrong-pw"); code != http.StatusTooManyRequests {
+		t.Fatalf("6th attempt with rotated spoofed xff[0] = %d, want 429", code)
+	}
+	// Different real client IP (100.64.0.6) behind same Docker gateway is NOT blocked.
+	if code := postLogin("172.18.0.1:41002", "1.2.3.4, 100.64.0.6", "correct-horse-battery"); code != http.StatusOK {
+		t.Fatalf("clean client 100.64.0.6 behind 172.18.0.1 = %d, want 200", code)
+	}
+
+	// 2. Non-proxy remoteAddr ignores XFF completely even if attacker rotates XFF every request.
+	for i := 0; i < 5; i++ {
+		code := postLogin("198.51.100.77:5555", "8.8.8."+itoa64(int64(i+1)), "wrong-pw")
+		if code != http.StatusUnauthorized {
+			t.Fatalf("direct attempt %d = %d, want 401", i, code)
+		}
+	}
+	if code := postLogin("198.51.100.77:5556", "8.8.8.99", "wrong-pw"); code != http.StatusTooManyRequests {
+		t.Fatalf("6th direct attempt with rotated XFF = %d, want 429", code)
+	}
+}
+
+func TestCreateSourceReservedSlugs(t *testing.T) {
+	env := newTestEnv(t)
+	cookie := setupAndLogin(t, env)
+
+	for _, tc := range []struct {
+		title    string
+		wantSlug string
+	}{
+		{title: "All", wantSlug: "feed-all"},
+		{title: "Status", wantSlug: "feed-status"},
+	} {
+		rec := doJSONReq(t, env.handler, http.MethodPost, "http://localhost:8090/api/sources", map[string]any{
+			"platform": "x",
+			"kind":     "search",
+			"title":    tc.title,
+			"target":   "golang " + tc.title,
+		}, cookie)
+		if rec.Code != http.StatusCreated {
+			t.Fatalf("create %q = %d, body=%s", tc.title, rec.Code, rec.Body.String())
+		}
+		var src model.Source
+		if err := json.Unmarshal(rec.Body.Bytes(), &src); err != nil {
+			t.Fatalf("decode source: %v", err)
+		}
+		if src.Slug != tc.wantSlug {
+			t.Fatalf("title %q produced slug %q, want %q", tc.title, src.Slug, tc.wantSlug)
+		}
+	}
+
+	tok, _ := env.authMgr.FeedToken(context.Background())
+	recFeed := doJSONReq(t, env.handler, http.MethodGet, "http://localhost:8090/feeds/"+tok+"/x/feed-all.atom", nil, nil)
+	if recFeed.Code != http.StatusOK {
+		t.Fatalf("GET feed-all.atom = %d, want 200", recFeed.Code)
+	}
+}
+
+func TestRecycleChromeBusyGuard(t *testing.T) {
+	env := newTestEnv(t)
+	cookie := setupAndLogin(t, env)
+
+	env.scheduler.VNCConnected()
+	defer func() {
+		env.scheduler.VNCDisconnected()
+		env.scheduler.ClearVNCGrace()
+	}()
+
+	rec := doJSONReq(t, env.handler, http.MethodPost, "http://localhost:8090/api/chrome/recycle", nil, cookie)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("POST /api/chrome/recycle while busy = %d, want 409 (body=%s)", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), "chrome recycle unavailable while browser view or capture is active") {
+		t.Fatalf("unexpected busy recycle error body: %s", rec.Body.String())
+	}
+	env.supervisor.mu.Lock()
+	calls := env.supervisor.recycleCalls
+	env.supervisor.mu.Unlock()
+	if calls != 0 {
+		t.Fatalf("RecycleChrome called %d times while busy, want 0", calls)
+	}
+}
+
+func TestCombinedFeedsExcludeDisabledAndDeletedSources(t *testing.T) {
+	env := newTestEnv(t)
+	ctx := context.Background()
+	tok, err := env.authMgr.FeedToken(ctx)
+	if err != nil {
+		t.Fatalf("FeedToken: %v", err)
+	}
+
+	xFollowing, _ := env.store.GetSourceBySlug(ctx, "x", "following")
+	xDisabled, _ := env.store.CreateSource(ctx, model.Source{
+		Platform: "x", Kind: "search", Title: "Off", Slug: "off-src", Target: "off", Enabled: false, IntervalMinSec: 900, IntervalMaxSec: 1800,
+	})
+	xDeleted, _ := env.store.CreateSource(ctx, model.Source{
+		Platform: "x", Kind: "search", Title: "Del", Slug: "del-src", Target: "del", Enabled: true, IntervalMinSec: 900, IntervalMaxSec: 1800,
+	})
+	liFollowing, _ := env.store.GetSourceBySlug(ctx, "linkedin", "following")
+
+	t0 := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	seed := func(platform, rid, body string, srcID int64) {
+		p, err := env.store.UpsertPost(ctx, model.Post{
+			Platform: platform, RemoteID: rid, AuthorHandle: "alice", BodyText: body,
+			Permalink: "https://example.com/" + rid, PublishedAt: t0,
+		})
+		if err != nil {
+			t.Fatalf("UpsertPost %s: %v", rid, err)
+		}
+		if err := env.store.LinkSourcePost(ctx, srcID, p.ID, t0); err != nil {
+			t.Fatalf("LinkSourcePost %s: %v", rid, err)
+		}
+	}
+
+	seed("x", "post-enabled", "VISIBLE_POST_TEXT", xFollowing.ID)
+	seed("x", "post-disabled-src", "HIDDEN_DISABLED_SOURCE", xDisabled.ID)
+	seed("x", "post-deleted-src", "HIDDEN_DELETED_SOURCE", xDeleted.ID)
+	seed("linkedin", "post-disabled-plat", "HIDDEN_DISABLED_PLATFORM", liFollowing.ID)
+
+	_ = env.store.DeleteSource(ctx, xDeleted.ID)
+
+	for _, path := range []string{"/feeds/" + tok + "/all.atom", "/feeds/" + tok + "/x/all.atom"} {
+		rec := doJSONReq(t, env.handler, http.MethodGet, "http://localhost:8090"+path, nil, nil)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d", path, rec.Code)
+		}
+		body := rec.Body.String()
+		if !strings.Contains(body, "VISIBLE_POST_TEXT") {
+			t.Fatalf("%s missing visible post:\n%s", path, body)
+		}
+		for _, hidden := range []string{"HIDDEN_DISABLED_SOURCE", "HIDDEN_DELETED_SOURCE", "HIDDEN_DISABLED_PLATFORM"} {
+			if strings.Contains(body, hidden) {
+				t.Fatalf("%s leaked %s:\n%s", path, hidden, body)
+			}
+		}
+	}
+
+	recLI := doJSONReq(t, env.handler, http.MethodGet, "http://localhost:8090/feeds/"+tok+"/linkedin/all.atom", nil, nil)
+	if recLI.Code != http.StatusOK || strings.Contains(recLI.Body.String(), "HIDDEN_DISABLED_PLATFORM") {
+		t.Fatalf("disabled platform linkedin/all.atom leaked post: code=%d body=%s", recLI.Code, recLI.Body.String())
+	}
+}
+
+func TestServerNilGuardsAndInvalidAuthConfig(t *testing.T) {
+	tmp := t.TempDir()
+	store, err := db.Open(filepath.Join(tmp, "feedback.db"))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	// 1. Invalid PublicURL causes auth.NewManager failure; server.New must not panic, and auth endpoints fail safely.
+	var logBuf bytes.Buffer
+	prevOut := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(prevOut) })
+
+	hBadAuth := server.New(server.Deps{
+		Store:  store,
+		Config: config.Config{PublicURL: "://invalid"},
+	})
+	if !strings.Contains(logBuf.String(), "init auth manager") {
+		t.Fatalf("expected auth init failure logged, got %q", logBuf.String())
+	}
+	for _, path := range []string{"/api/auth/setup", "/api/auth/login"} {
+		rec := doJSONReq(t, hBadAuth, http.MethodPost, "http://localhost:8090"+path, map[string]string{"password": "valid-password-123"}, nil)
+		if rec.Code != http.StatusServiceUnavailable {
+			t.Fatalf("POST %s with nil auth = %d, want 503", path, rec.Code)
+		}
+	}
+
+	// 2. Nil scheduler in handlePause returns 503 instead of panicking.
+	hNilSched := server.New(server.Deps{
+		Store: store,
+		Config: config.Config{
+			AuthDisabled: true,
+		},
+	})
+	recPause := doJSONReq(t, hNilSched, http.MethodPost, "http://localhost:8090/api/pause", map[string]bool{"paused": true}, nil)
+	if recPause.Code != http.StatusServiceUnavailable {
+		t.Fatalf("POST /api/pause with nil scheduler = %d, want 503", recPause.Code)
+	}
+	recStatus := doJSONReq(t, hNilSched, http.MethodGet, "http://localhost:8090/api/status", nil, nil)
+	if recStatus.Code != http.StatusOK {
+		t.Fatalf("GET /api/status with nil scheduler = %d, want 200", recStatus.Code)
 	}
 }
 

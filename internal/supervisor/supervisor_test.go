@@ -1,11 +1,13 @@
 package supervisor
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -371,6 +373,8 @@ func TestCrashAutoRestartAndBoundedBackoff(t *testing.T) {
 	}
 	sup := New(cfg, nil)
 	sup.startProc = h.start
+	var logBuf syncLogBuffer
+	sup.logWriter = &logBuf
 	sup.lookPath = func(s string) (string, error) { return s, nil }
 	sup.startupDelay = time.Millisecond
 	sup.backoffBase = 2 * time.Millisecond
@@ -564,4 +568,255 @@ func TestStopChildrenConcurrentlyAndDefaultRecyclePause(t *testing.T) {
 			t.Errorf("expected %s to be SIGKILLed cleanly", name)
 		}
 	}
+}
+
+func TestStopTerminatesChromeBeforeXvfbAndStopsRemainingConcurrently(t *testing.T) {
+	ctx := context.Background()
+	var termOrderMu sync.Mutex
+	var events []string
+
+	type trackedProc struct {
+		*fakeProc
+		name string
+	}
+	procs := make(map[string]*fakeProc)
+	var procsMu sync.Mutex
+
+	sup := New(config.Config{ChromeProfileDir: t.TempDir()}, nil)
+	sup.lookPath = func(s string) (string, error) { return s, nil }
+	sup.startupDelay = time.Millisecond
+	sup.stopGrace = 45 * time.Millisecond
+	sup.startProc = func(spec ProcessSpec) (Process, error) {
+		ignoreTerm := spec.Name != "chrome"
+		fp := newFakeProc(spec.Name, ignoreTerm)
+		procsMu.Lock()
+		procs[spec.Name] = fp
+		procsMu.Unlock()
+		return &trackedSignalProc{
+			fakeProc: fp,
+			onSignal: func(sig os.Signal) {
+				termOrderMu.Lock()
+				events = append(events, "sig:"+spec.Name)
+				termOrderMu.Unlock()
+			},
+			onWaitDone: func() {
+				termOrderMu.Lock()
+				events = append(events, "exit:"+spec.Name)
+				termOrderMu.Unlock()
+			},
+		}, nil
+	}
+
+	if err := sup.Start(ctx); err != nil {
+		t.Fatalf("Start() error: %v", err)
+	}
+
+	start := time.Now()
+	if err := sup.Stop(ctx); err != nil {
+		t.Fatalf("Stop() error: %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed >= 120*time.Millisecond {
+		t.Fatalf("Stop() took %v; expected chrome exit + concurrent stop of remaining 4 (~45ms)", elapsed)
+	}
+
+	termOrderMu.Lock()
+	gotEvents := append([]string(nil), events...)
+	termOrderMu.Unlock()
+
+	chromeExitIdx := slices.Index(gotEvents, "exit:chrome")
+	if chromeExitIdx == -1 {
+		t.Fatalf("missing exit:chrome in events %v", gotEvents)
+	}
+	for _, other := range []string{"xvfb", "fluxbox", "x11vnc", "websockify"} {
+		sigIdx := slices.Index(gotEvents, "sig:"+other)
+		if sigIdx == -1 || sigIdx < chromeExitIdx {
+			t.Fatalf("expected chrome to finish exiting before %s received SIGTERM; events=%v", other, gotEvents)
+		}
+	}
+}
+
+type trackedSignalProc struct {
+	*fakeProc
+	onSignal   func(os.Signal)
+	onWaitDone func()
+}
+
+func (p *trackedSignalProc) Signal(sig os.Signal) error {
+	if p.onSignal != nil {
+		p.onSignal(sig)
+	}
+	return p.fakeProc.Signal(sig)
+}
+
+func (p *trackedSignalProc) Wait() error {
+	err := p.fakeProc.Wait()
+	if p.onWaitDone != nil {
+		p.onWaitDone()
+	}
+	return err
+}
+
+type syncLogBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *syncLogBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *syncLogBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.String()
+}
+
+func TestSupervisorLogsChildStdoutStderrAndErrors(t *testing.T) {
+	ctx := context.Background()
+	var logBuf syncLogBuffer
+
+	sup := New(config.Config{ChromeProfileDir: t.TempDir()}, nil)
+	sup.logWriter = &logBuf
+	sup.startupDelay = time.Millisecond
+	sup.backoffBase = 2 * time.Millisecond
+	sup.backoffMax = 4 * time.Millisecond
+	sup.stopGrace = 200 * time.Millisecond
+
+	// 1. Real child process via sup.startProc pipes stdout, stderr, and partial tail lines with [supervisor:<name>] prefix.
+	proc, err := sup.startProc(ProcessSpec{
+		Name: "xvfb",
+		Path: "sh",
+		Args: []string{"-c", "echo out-line; echo err-line >&2; printf 'tail-no-nl'; exit 7"},
+	})
+	if err != nil {
+		t.Fatalf("startProc real sh: %v", err)
+	}
+	if waitErr := proc.Wait(); waitErr == nil {
+		t.Fatalf("expected non-zero exit from test shell script")
+	}
+	logs := logBuf.String()
+	for _, want := range []string{
+		"[supervisor:xvfb] out-line",
+		"[supervisor:xvfb] err-line",
+		"[supervisor:xvfb] tail-no-nl",
+	} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected log %q in:\n%s", want, logs)
+		}
+	}
+
+	// 2. Non-nil crash exit errors and restart launch failures are logged with [supervisor:<name>].
+	var logBuf2 syncLogBuffer
+	h := newFakeHarness()
+	var failNextFluxbox atomic.Bool
+	sup2 := New(config.Config{ChromeProfileDir: t.TempDir()}, nil)
+	sup2.logWriter = &logBuf2
+	sup2.lookPath = func(s string) (string, error) { return s, nil }
+	sup2.startupDelay = time.Millisecond
+	sup2.backoffBase = 2 * time.Millisecond
+	sup2.backoffMax = 4 * time.Millisecond
+	sup2.startProc = func(spec ProcessSpec) (Process, error) {
+		if spec.Name == "fluxbox" && failNextFluxbox.CompareAndSwap(true, false) {
+			return nil, errors.New("fluxbox launch boom")
+		}
+		return h.start(spec)
+	}
+	if err := sup2.Start(ctx); err != nil {
+		t.Fatalf("sup2.Start: %v", err)
+	}
+	defer func() { _ = sup2.Stop(ctx) }()
+
+	failNextFluxbox.Store(true)
+	h.lastProc("fluxbox").crash(errors.New("fluxbox exit 2"))
+	waitForCond(t, time.Second, func() bool {
+		s := logBuf2.String()
+		return strings.Contains(s, "[supervisor:fluxbox]") &&
+			strings.Contains(s, "fluxbox exit 2") &&
+			strings.Contains(s, "fluxbox launch boom")
+	}, "supervisor exit and launch error logs")
+}
+
+func TestStartCleansX11LocksAndWaitsForX11Socket(t *testing.T) {
+	tmp := t.TempDir()
+	xLock := filepath.Join(tmp, ".X99-lock")
+	xSockDir := filepath.Join(tmp, ".X11-unix")
+	if err := os.MkdirAll(xSockDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	xSock := filepath.Join(xSockDir, "X99")
+	if err := os.WriteFile(xLock, []byte("999\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(xSock, []byte("stale"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Build real executable stubs for Xvfb/fluxbox/x11vnc/websockify/google-chrome-stable so real *execProcess path runs.
+	binDir := filepath.Join(tmp, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	xvfbScript := "#!/bin/sh\n" +
+		"if [ -e \"" + xLock + "\" ] || [ -e \"" + xSock + "\" ]; then\n" +
+		"  echo 'STALE_LOCKS_PRESENT' >&2\n" +
+		"  touch \"" + filepath.Join(tmp, "xvfb-saw-stale") + "\"\n" +
+		"  exit 1\n" +
+		"fi\n" +
+		"sleep 0.06\n" +
+		"printf 'fresh' > \"" + xSock + "\"\n" +
+		"trap 'exit 0' TERM INT\n" +
+		"while :; do sleep 0.05; done\n"
+	if err := os.WriteFile(filepath.Join(binDir, "Xvfb"), []byte(xvfbScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	fluxboxFlag := filepath.Join(tmp, "fluxbox-saw-socket")
+	fluxboxRacedFlag := filepath.Join(tmp, "fluxbox-raced")
+	fluxboxScript := "#!/bin/sh\n" +
+		"if [ \"$(cat \"" + xSock + "\" 2>/dev/null)\" = \"fresh\" ]; then touch \"" + fluxboxFlag + "\"; else touch \"" + fluxboxRacedFlag + "\"; exit 1; fi\n" +
+		"trap 'exit 0' TERM INT\n" +
+		"while :; do sleep 0.05; done\n"
+	if err := os.WriteFile(filepath.Join(binDir, "fluxbox"), []byte(fluxboxScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	idleScript := "#!/bin/sh\ntrap 'exit 0' TERM INT\nwhile :; do sleep 0.05; done\n"
+	for _, name := range []string{"x11vnc", "websockify", "google-chrome-stable"} {
+		if err := os.WriteFile(filepath.Join(binDir, name), []byte(idleScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	var logBuf syncLogBuffer
+	sup := New(config.Config{ChromeProfileDir: filepath.Join(tmp, "profile")}, nil)
+	sup.logWriter = &logBuf
+	sup.x11LockPath = xLock
+	sup.x11SocketPath = xSock
+	sup.x11WaitTimeout = 2 * time.Second
+	sup.startupDelay = 5 * time.Millisecond
+	sup.stopGrace = 200 * time.Millisecond
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := sup.Start(ctx); err != nil {
+		t.Fatalf("Start() error: %v\nlogs:\n%s", err, logBuf.String())
+	}
+	defer func() { _ = sup.Stop(context.Background()) }()
+
+	if _, err := os.Stat(filepath.Join(tmp, "xvfb-saw-stale")); err == nil {
+		t.Fatalf("stale X11 locks were still present when Xvfb started")
+	}
+	if _, err := os.Stat(fluxboxRacedFlag); err == nil {
+		t.Fatalf("fluxbox launched before Xvfb created X11 socket")
+	}
+	if strings.Contains(logBuf.String(), "STALE_LOCKS_PRESENT") {
+		t.Fatalf("stale X11 locks were not removed before Xvfb started:\n%s", logBuf.String())
+	}
+	waitForCond(t, time.Second, func() bool {
+		_, err := os.Stat(fluxboxFlag)
+		return err == nil
+	}, "fluxbox observing X99 socket created by Xvfb")
 }

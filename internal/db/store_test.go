@@ -439,7 +439,7 @@ func TestPostsUpsertLinkListAndThreads(t *testing.T) {
 	}
 
 	all, err := st.ListAllPosts(ctx, 10)
-	if err != nil || len(all) != 3 {
+	if err != nil || len(all) != 2 {
 		t.Fatalf("ListAllPosts len=%d err=%v", len(all), err)
 	}
 
@@ -615,5 +615,114 @@ func TestSystemEventsDedupeAndCaptureSamples(t *testing.T) {
 	samples, _ = st.ListCaptureSamples(ctx, src.ID)
 	if len(samples[0].Body) > 512*1024 {
 		t.Fatalf("sample body length = %d, exceeds 512KB", len(samples[0].Body))
+	}
+}
+
+func TestListPostsExcludesDisabledSourcesDeletedSourcesAndDisabledPlatforms(t *testing.T) {
+	ctx := context.Background()
+	st, _ := openTestStore(t)
+
+	xFollowing, err := st.GetSourceBySlug(ctx, model.PlatformX, "following")
+	if err != nil {
+		t.Fatalf("get x/following: %v", err)
+	}
+	xDisabled, err := st.CreateSource(ctx, model.Source{
+		Platform:       model.PlatformX,
+		Kind:           model.KindSearch,
+		Title:          "Disabled X Search",
+		Slug:           "disabled-search",
+		Target:         "golang",
+		Enabled:        false,
+		IntervalMinSec: 900,
+		IntervalMaxSec: 1800,
+	})
+	if err != nil {
+		t.Fatalf("CreateSource disabled: %v", err)
+	}
+	xToDelete, err := st.CreateSource(ctx, model.Source{
+		Platform:       model.PlatformX,
+		Kind:           model.KindSearch,
+		Title:          "Deleted X Search",
+		Slug:           "deleted-search",
+		Target:         "rust",
+		Enabled:        true,
+		IntervalMinSec: 900,
+		IntervalMaxSec: 1800,
+	})
+	if err != nil {
+		t.Fatalf("CreateSource to delete: %v", err)
+	}
+	// linkedin is seeded with enabled = 0, while linkedin/following is seeded with enabled = 1.
+	liFollowing, err := st.GetSourceBySlug(ctx, model.PlatformLinkedIn, "following")
+	if err != nil {
+		t.Fatalf("get linkedin/following: %v", err)
+	}
+
+	t0 := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	insertAndLink := func(platform, rid string, offset time.Duration, srcIDs ...int64) {
+		p, err := st.UpsertPost(ctx, model.Post{
+			Platform:     platform,
+			RemoteID:     rid,
+			AuthorHandle: "user",
+			BodyText:     "body " + rid,
+			Permalink:    "https://example.com/" + rid,
+			PublishedAt:  t0.Add(offset),
+		})
+		if err != nil {
+			t.Fatalf("UpsertPost %s: %v", rid, err)
+		}
+		for _, sid := range srcIDs {
+			if err := st.LinkSourcePost(ctx, sid, p.ID, t0); err != nil {
+				t.Fatalf("LinkSourcePost %s -> %d: %v", rid, sid, err)
+			}
+		}
+	}
+
+	// Linked to enabled source on enabled platform (and also linked to disabled source -> must appear once!).
+	insertAndLink(model.PlatformX, "x-enabled", 4*time.Minute, xFollowing.ID, xDisabled.ID)
+	// Linked ONLY to disabled source on enabled platform -> excluded.
+	insertAndLink(model.PlatformX, "x-disabled-only", 3*time.Minute, xDisabled.ID)
+	// Linked ONLY to source that gets deleted -> excluded.
+	insertAndLink(model.PlatformX, "x-deleted-only", 2*time.Minute, xToDelete.ID)
+	// Linked to enabled source on disabled platform (linkedin) -> excluded.
+	insertAndLink(model.PlatformLinkedIn, "li-disabled-plat", 1*time.Minute, liFollowing.ID)
+	// Unlinked post -> excluded.
+	insertAndLink(model.PlatformX, "x-unlinked", 0)
+
+	if err := st.DeleteSource(ctx, xToDelete.ID); err != nil {
+		t.Fatalf("DeleteSource: %v", err)
+	}
+
+	all, err := st.ListAllPosts(ctx, 20)
+	if err != nil {
+		t.Fatalf("ListAllPosts: %v", err)
+	}
+	if len(all) != 1 || all[0].RemoteID != "x-enabled" {
+		t.Fatalf("ListAllPosts = %+v, want only [x-enabled]", all)
+	}
+
+	xPosts, err := st.ListPostsByPlatform(ctx, model.PlatformX, 20)
+	if err != nil {
+		t.Fatalf("ListPostsByPlatform(x): %v", err)
+	}
+	if len(xPosts) != 1 || xPosts[0].RemoteID != "x-enabled" {
+		t.Fatalf("ListPostsByPlatform(x) = %+v, want only [x-enabled]", xPosts)
+	}
+
+	liPosts, err := st.ListPostsByPlatform(ctx, model.PlatformLinkedIn, 20)
+	if err != nil {
+		t.Fatalf("ListPostsByPlatform(linkedin): %v", err)
+	}
+	if len(liPosts) != 0 {
+		t.Fatalf("ListPostsByPlatform(linkedin) = %+v, want empty when platform disabled", liPosts)
+	}
+
+	// Enabling LinkedIn platform surfaces li-disabled-plat immediately.
+	if err := st.SetPlatformEnabled(ctx, model.PlatformLinkedIn, true); err != nil {
+		t.Fatalf("SetPlatformEnabled(linkedin, true): %v", err)
+	}
+	liPostsAfter, err := st.ListPostsByPlatform(ctx, model.PlatformLinkedIn, 20)
+	if err != nil || len(liPostsAfter) != 1 || liPostsAfter[0].RemoteID != "li-disabled-plat" {
+		t.Fatalf("ListPostsByPlatform(linkedin) after enable = %+v (err=%v), want [li-disabled-plat]", liPostsAfter, err)
 	}
 }

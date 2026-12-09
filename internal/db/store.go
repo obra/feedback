@@ -534,14 +534,23 @@ func (s *Store) ListPostsBySource(ctx context.Context, sourceID int64, limit int
 func (s *Store) ListPostsByPlatform(ctx context.Context, platform string, limit int) ([]model.Post, error) {
 	limit = normalizeLimit(limit, 100)
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, platform, remote_id, conversation_id, in_reply_to_id, in_reply_to_author, thread_root_remote_id,
-		       author_handle, author_name, author_url, author_avatar_url,
-		       reposted_by_handle, reposted_by_name, body_text, body_html, permalink,
-		       published_at, captured_at, updated_at,
-		       outbound_urls_json, media_json, quoted_post_json, metrics_json, is_reply
-		FROM posts
-		WHERE platform = ?
-		ORDER BY published_at DESC, id DESC
+		SELECT p.id, p.platform, p.remote_id, p.conversation_id, p.in_reply_to_id, p.in_reply_to_author, p.thread_root_remote_id,
+		       p.author_handle, p.author_name, p.author_url, p.author_avatar_url,
+		       p.reposted_by_handle, p.reposted_by_name, p.body_text, p.body_html, p.permalink,
+		       p.published_at, p.captured_at, p.updated_at,
+		       p.outbound_urls_json, p.media_json, p.quoted_post_json, p.metrics_json, p.is_reply
+		FROM posts p
+		WHERE p.platform = ?
+		  AND EXISTS (
+			SELECT 1
+			FROM source_posts sp
+			JOIN sources s ON s.id = sp.source_id
+			JOIN platforms pl ON pl.name = s.platform
+			WHERE sp.post_id = p.id
+			  AND s.enabled = 1
+			  AND pl.enabled = 1
+		  )
+		ORDER BY p.published_at DESC, p.id DESC
 		LIMIT ?
 	`, platform, limit)
 	if err != nil {
@@ -554,13 +563,22 @@ func (s *Store) ListPostsByPlatform(ctx context.Context, platform string, limit 
 func (s *Store) ListAllPosts(ctx context.Context, limit int) ([]model.Post, error) {
 	limit = normalizeLimit(limit, 100)
 	rows, err := s.db.QueryContext(ctx, `
-		SELECT id, platform, remote_id, conversation_id, in_reply_to_id, in_reply_to_author, thread_root_remote_id,
-		       author_handle, author_name, author_url, author_avatar_url,
-		       reposted_by_handle, reposted_by_name, body_text, body_html, permalink,
-		       published_at, captured_at, updated_at,
-		       outbound_urls_json, media_json, quoted_post_json, metrics_json, is_reply
-		FROM posts
-		ORDER BY published_at DESC, id DESC
+		SELECT p.id, p.platform, p.remote_id, p.conversation_id, p.in_reply_to_id, p.in_reply_to_author, p.thread_root_remote_id,
+		       p.author_handle, p.author_name, p.author_url, p.author_avatar_url,
+		       p.reposted_by_handle, p.reposted_by_name, p.body_text, p.body_html, p.permalink,
+		       p.published_at, p.captured_at, p.updated_at,
+		       p.outbound_urls_json, p.media_json, p.quoted_post_json, p.metrics_json, p.is_reply
+		FROM posts p
+		WHERE EXISTS (
+			SELECT 1
+			FROM source_posts sp
+			JOIN sources s ON s.id = sp.source_id
+			JOIN platforms pl ON pl.name = s.platform
+			WHERE sp.post_id = p.id
+			  AND s.enabled = 1
+			  AND pl.enabled = 1
+		  )
+		ORDER BY p.published_at DESC, p.id DESC
 		LIMIT ?
 	`, limit)
 	if err != nil {
