@@ -1,0 +1,109 @@
+{
+  "globalObjects": {
+    "users": {
+      "201": {
+        "id_str": "201",
+        "screen_name": "frank_mentions",
+        "name": "Frank Reviewer",
+        "profile_image_url_https": "https://pbs.twimg.com/profile_images/201/frank.jpg"
+      },
+      "202": {
+        "id_str": "202",
+        "screen_name": "grace_ops",
+        "name": "Grace Ops",
+        "profile_image_url_https": "https://pbs.twimg.com/profile_images/202/grace.jpg"
+      }
+    },
+    "tweets": {
+      "1891001": {
+        "id_str": "1891001",
+        "conversation_id_str": "1891000",
+        "in_reply_to_status_id_str": "1891000",
+        "in_reply_to_screen_name": "jesse",
+        "user_id_str": "201",
+        "created_at": "Tue Dec 08 22:05:00 +0000 2026",
+        "full_text": "@jesse Check out the Atom enclosure spec update here: https://t.co/atom1",
+        "reply_count": 1,
+        "retweet_count": 0,
+        "favorite_count": 4,
+        "entities": {
+          "urls": [
+            {
+              "url": "https://t.co/atom1",
+              "expanded_url": "https://datatracker.ietf.org/doc/html/rfc4287",
+              "display_url": "datatracker.ietf.org/doc/html/rfc4287"
+            }
+          ]
+        },
+        "extended_entities": {
+          "media": [
+            {
+              "id_str": "9101",
+              "type": "animated_gif",
+              "media_url_https": "https://pbs.twimg.com/tweet_video_thumb/gifposter.jpg",
+              "ext_alt_text": "Animated feed parser diagram",
+              "sizes": {
+                "large": {
+                  "w": 800,
+                  "h": 600
+                }
+              }
+            }
+          ]
+        }
+      },
+      "1891002": {
+        "id_str": "1891002",
+        "conversation_id_str": "1891002",
+        "user_id_str": "202",
+        "created_at": "Tue Dec 08 22:10:00 +0000 2026",
+        "full_text": "RT @frank_mentions: Thread on Atom 1.0 feed caching",
+        "retweeted_status_id_str": "1890900"
+      },
+      "1890900": {
+        "id_str": "1890900",
+        "conversation_id_str": "1890900",
+        "user_id_str": "201",
+        "created_at": "Tue Dec 08 21:00:00 +0000 2026",
+        "full_text": "Thread on Atom 1.0 feed caching and conditional GET ETag headers.",
+        "favorite_count": 33,
+        "retweet_count": 7
+      }
+    }
+  },
+  "timeline": {
+    "id": "Notifications",
+    "instructions": [
+      {
+        "addEntries": {
+          "entries": [
+            {
+              "entryId": "notification-1",
+              "content": {
+                "item": {
+                  "content": {
+                    "tweet": {
+                      "id": "1891001"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "entryId": "notification-2",
+              "content": {
+                "item": {
+                  "content": {
+                    "tweet": {
+                      "id": "1891002"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        }
+      }
+    ]
+  }
+}

@@ -1,0 +1,341 @@
+package linkedin_test
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/obra/feedback/internal/adapters"
+	"github.com/obra/feedback/internal/adapters/linkedin"
+	"github.com/obra/feedback/internal/model"
+)
+
+var _ adapters.Adapter = (*linkedin.Adapter)(nil)
+
+func readFixture(t *testing.T, name string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(filepath.Join("testdata", name))
+	if err != nil {
+		t.Fatalf("read fixture %s: %v", name, err)
+	}
+	return b
+}
+
+func TestLinkedInMetadataAndTargetURLs(t *testing.T) {
+	a := linkedin.New()
+	if got := a.Platform(); got != model.PlatformLinkedIn {
+		t.Fatalf("Platform() = %q, want %q", got, model.PlatformLinkedIn)
+	}
+	if got := a.LoginURL(); got != "https://www.linkedin.com/login" {
+		t.Fatalf("LoginURL() = %q, want https://www.linkedin.com/login", got)
+	}
+	if a.NeedsSSRData() {
+		t.Fatalf("NeedsSSRData() = true, want false")
+	}
+	if js := a.PreScrollJS(model.Source{Kind: model.KindFollowing}); js != "" {
+		t.Fatalf("PreScrollJS = %q, want empty", js)
+	}
+
+	wantKinds := []string{"following", "mentions", "profile", "search"}
+	gotKinds := a.SourceKinds()
+	if len(gotKinds) != len(wantKinds) {
+		t.Fatalf("SourceKinds() = %v, want %v", gotKinds, wantKinds)
+	}
+	for i := range wantKinds {
+		if gotKinds[i] != wantKinds[i] {
+			t.Fatalf("SourceKinds()[%d] = %q, want %q", i, gotKinds[i], wantKinds[i])
+		}
+	}
+
+	tests := []struct {
+		name    string
+		src     model.Source
+		wantURL string
+		wantErr bool
+	}{
+		{
+			name:    "following",
+			src:     model.Source{Kind: model.KindFollowing},
+			wantURL: "https://www.linkedin.com/feed/?sortBy=date_posted",
+		},
+		{
+			name:    "mentions",
+			src:     model.Source{Kind: model.KindMentions},
+			wantURL: "https://www.linkedin.com/notifications/",
+		},
+		{
+			name:    "profile in prefix",
+			src:     model.Source{Kind: model.KindProfile, Target: "in/jessevincent"},
+			wantURL: "https://www.linkedin.com/in/jessevincent/recent-activity/all/",
+		},
+		{
+			name:    "profile company prefix",
+			src:     model.Source{Kind: model.KindProfile, Target: "company/prime-radiant"},
+			wantURL: "https://www.linkedin.com/company/prime-radiant/posts/",
+		},
+		{
+			name:    "profile full person url",
+			src:     model.Source{Kind: model.KindProfile, Target: "https://www.linkedin.com/in/jessevincent/details/projects/"},
+			wantURL: "https://www.linkedin.com/in/jessevincent/recent-activity/all/",
+		},
+		{
+			name:    "profile full company url",
+			src:     model.Source{Kind: model.KindProfile, Target: "https://linkedin.com/company/anthropicresearch/"},
+			wantURL: "https://www.linkedin.com/company/anthropicresearch/posts/",
+		},
+		{
+			name:    "profile bare slug",
+			src:     model.Source{Kind: model.KindProfile, Target: "jessevincent"},
+			wantURL: "https://www.linkedin.com/in/jessevincent/recent-activity/all/",
+		},
+		{
+			name:    "profile empty",
+			src:     model.Source{Kind: model.KindProfile, Target: "   "},
+			wantErr: true,
+		},
+		{
+			name:    "profile invalid foreign url",
+			src:     model.Source{Kind: model.KindProfile, Target: "https://evil.example/in/alice"},
+			wantErr: true,
+		},
+		{
+			name:    "search",
+			src:     model.Source{Kind: model.KindSearch, Target: "sqlite feed reader"},
+			wantURL: "https://www.linkedin.com/search/results/content/?keywords=sqlite+feed+reader&sortBy=%22date_posted%22",
+		},
+		{
+			name:    "search empty",
+			src:     model.Source{Kind: model.KindSearch, Target: ""},
+			wantErr: true,
+		},
+		{
+			name:    "unsupported kind",
+			src:     model.Source{Kind: model.KindList},
+			wantErr: true,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := a.TargetURL(tc.src)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("TargetURL(%+v) = %q, want error", tc.src, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("TargetURL(%+v) unexpected error: %v", tc.src, err)
+			}
+			if got != tc.wantURL {
+				t.Fatalf("TargetURL(%+v) = %q, want %q", tc.src, got, tc.wantURL)
+			}
+		})
+	}
+}
+
+func TestLinkedInMatchResponse(t *testing.T) {
+	a := linkedin.New()
+	tests := []struct {
+		url    string
+		mime   string
+		status int
+		want   bool
+	}{
+		{"https://www.linkedin.com/voyager/api/graphql?queryId=voyagerFeedDashMainFeed", "application/json", 200, true},
+		{"https://www.linkedin.com/voyager/api/feed/updates?q=chronFeed", "application/vnd.linkedin.normalized+json+2.1", 200, true},
+		{"https://www.linkedin.com/voyager/api/voyagerFeedDashMainFeed", "application/json; charset=utf-8", 200, true},
+		{"https://www.linkedin.com/voyager/api/identity/dash/profiles", "application/json", 200, true},
+		{"https://www.linkedin.com/voyager/api/graphql", "text/html", 200, false},
+		{"https://www.linkedin.com/voyager/api/graphql", "application/json", 403, false},
+		{"https://www.linkedin.com/voyager/api/messaging/conversations", "application/json", 200, false},
+		{"https://evil.example/voyager/api/graphql", "application/json", 200, false},
+	}
+
+	for _, tc := range tests {
+		if got := a.MatchResponse(tc.url, tc.mime, tc.status); got != tc.want {
+			t.Errorf("MatchResponse(%q, %q, %d) = %v, want %v", tc.url, tc.mime, tc.status, got, tc.want)
+		}
+	}
+}
+
+func TestLinkedInParseResponseVoyager(t *testing.T) {
+	a := linkedin.New()
+	body := readFixture(t, "voyager_feed.json")
+	src := model.Source{Platform: model.PlatformLinkedIn, Kind: model.KindFollowing}
+
+	res, err := a.ParseResponse(src, "https://www.linkedin.com/voyager/api/graphql", body)
+	if err != nil {
+		t.Fatalf("ParseResponse error: %v", err)
+	}
+	if res.Challenge != adapters.ChallengeNone {
+		t.Fatalf("Challenge = %q, want none", res.Challenge)
+	}
+	// 4 top-level feed updates (inner reshare targets must not duplicate as standalone posts).
+	if len(res.Posts) != 4 {
+		t.Fatalf("len(Posts) = %d, want 4", len(res.Posts))
+	}
+
+	byID := map[string]model.CapturedPost{}
+	for _, p := range res.Posts {
+		byID[p.RemoteID] = p
+	}
+
+	// 1. Regular post with article card, vectorImage, commentary URL, metrics, epoch ms.
+	p1, ok := byID["urn:li:activity:7271001001"]
+	if !ok {
+		t.Fatalf("missing post urn:li:activity:7271001001")
+	}
+	if p1.AuthorHandle != "alice-eng" || p1.AuthorName != "Alice Engineer" || p1.AuthorURL != "https://www.linkedin.com/in/alice-eng/" {
+		t.Errorf("p1 author = %q / %q / %q", p1.AuthorHandle, p1.AuthorName, p1.AuthorURL)
+	}
+	if p1.AuthorAvatarURL != "https://media.licdn.com/dms/image/avatars/alice_200.jpg" {
+		t.Errorf("p1 avatar = %q", p1.AuthorAvatarURL)
+	}
+	if p1.Permalink != "https://www.linkedin.com/feed/update/urn:li:activity:7271001001/" {
+		t.Errorf("p1 permalink = %q", p1.Permalink)
+	}
+	wantT1 := time.UnixMilli(1765218000000).UTC()
+	if !p1.PublishedAt.Equal(wantT1) {
+		t.Errorf("p1 published_at = %v, want %v", p1.PublishedAt, wantT1)
+	}
+	if len(p1.OutboundURLs) != 2 {
+		t.Fatalf("p1 len(OutboundURLs) = %d, want 2: %+v", len(p1.OutboundURLs), p1.OutboundURLs)
+	}
+	if len(p1.Media) != 1 || p1.Media[0].Kind != "image" || p1.Media[0].SourceURL != "https://media.licdn.com/dms/image/bench_large.jpg" || p1.Media[0].Width != 1200 {
+		t.Errorf("p1 media = %+v", p1.Media)
+	}
+	if p1.Metrics.Likes != 42 || p1.Metrics.Replies != 5 || p1.Metrics.Reposts != 3 {
+		t.Errorf("p1 metrics = %+v", p1.Metrics)
+	}
+
+	// 2. Pure reshare: attribution to Bob Curator, content/author/permalink from Acme Engineering.
+	p2, ok := byID["urn:li:activity:7270999000"]
+	if !ok {
+		t.Fatalf("missing reshared original urn:li:activity:7270999000")
+	}
+	if p2.RepostedByHandle != "bob-curator" || p2.RepostedByName != "Bob Curator" {
+		t.Errorf("p2 repost attribution = %q / %q", p2.RepostedByHandle, p2.RepostedByName)
+	}
+	if p2.AuthorHandle != "acme-eng" || p2.AuthorName != "Acme Engineering" {
+		t.Errorf("p2 author = %q / %q", p2.AuthorHandle, p2.AuthorName)
+	}
+	if p2.Permalink != "https://www.linkedin.com/feed/update/urn:li:activity:7270999000/" {
+		t.Errorf("p2 permalink = %q", p2.Permalink)
+	}
+	if len(p2.OutboundURLs) != 1 || p2.OutboundURLs[0].ResolvedURL != "https://acme.example.org/deterministic-atom" {
+		t.Errorf("p2 outbound_urls = %+v", p2.OutboundURLs)
+	}
+
+	// 3. Commented reshare: QuotedPost populated.
+	p3, ok := byID["urn:li:activity:7271003003"]
+	if !ok {
+		t.Fatalf("missing quote reshare urn:li:activity:7271003003")
+	}
+	if p3.QuotedPost == nil || p3.QuotedPost.RemoteID != "urn:li:activity:7270888000" || p3.QuotedPost.AuthorHandle != "dan-researcher" {
+		t.Errorf("p3 QuotedPost = %+v", p3.QuotedPost)
+	}
+
+	// 4. Video poster + relative timestamp fallback ("3h • Edited • 🌐").
+	p4, ok := byID["urn:li:activity:7271004004"]
+	if !ok {
+		t.Fatalf("missing video post urn:li:activity:7271004004")
+	}
+	if len(p4.Media) != 1 || p4.Media[0].Kind != "video_poster" || p4.Media[0].SourceURL != "https://media.licdn.com/dms/image/video/clip_poster.jpg" {
+		t.Errorf("p4 media = %+v", p4.Media)
+	}
+	age := time.Since(p4.PublishedAt)
+	if age < 2*time.Hour+55*time.Minute || age > 3*time.Hour+5*time.Minute {
+		t.Errorf("p4 relative PublishedAt = %v (age=%v), want ~3h ago", p4.PublishedAt, age)
+	}
+
+	classic := []byte(`{
+		"data": {
+			"elements": [
+				{
+					"entityUrn": "urn:li:fs_updateV2:(urn:li:activity:7278001001,FEED_DETAIL,EMPTY,DEFAULT,false)",
+					"updateMetadata": {"urn": "urn:li:activity:7278001001", "createdAt": 1765219000000},
+					"actor": {"name": {"text": "Classic Author"}, "navigationUrl": "https://www.linkedin.com/in/classic-author/"},
+					"commentary": {"text": {"text": "Classic Voyager format"}},
+					"content": {
+						"com.linkedin.voyager.feed.render.ArticleComponent": {
+							"title": {"text": "Classic Article"},
+							"navigationContext": {"actionTarget": "https://example.com/classic"}
+						}
+					}
+				}
+			]
+		}
+	}`)
+	classicRes, err := a.ParseResponse(src, "https://www.linkedin.com/voyager/api/feed/updates", classic)
+	if err != nil {
+		t.Fatalf("ParseResponse(classic) error: %v", err)
+	}
+	if len(classicRes.Posts) != 1 || classicRes.Posts[0].RemoteID != "urn:li:activity:7278001001" {
+		t.Fatalf("classic posts = %+v", classicRes.Posts)
+	}
+	if len(classicRes.Posts[0].OutboundURLs) != 1 || classicRes.Posts[0].OutboundURLs[0].Title != "Classic Article" {
+		t.Errorf("classic outbound_urls = %+v", classicRes.Posts[0].OutboundURLs)
+	}
+
+	rl := []byte(`{"status":429,"message":"Too many requests"}`)
+	rlRes, err := a.ParseResponse(src, "https://www.linkedin.com/voyager/api/graphql", rl)
+	if err != nil {
+		t.Fatalf("ParseResponse(429) error: %v", err)
+	}
+	if rlRes.Challenge != adapters.ChallengeRateLimited {
+		t.Fatalf("Challenge = %q, want %q", rlRes.Challenge, adapters.ChallengeRateLimited)
+	}
+
+	if _, err := a.ParseResponse(src, "https://www.linkedin.com/voyager/api/graphql", []byte("{invalid")); err == nil {
+		t.Fatalf("expected error on invalid JSON")
+	}
+}
+
+func TestLinkedInDetectChallengeAndDOMFallback(t *testing.T) {
+	a := linkedin.New()
+	cases := []struct {
+		name  string
+		url   string
+		title string
+		body  string
+		want  adapters.ChallengeKind
+	}{
+		{"checkpoint url", "https://www.linkedin.com/checkpoint/challenge/123", "Verify", "", adapters.ChallengeLogin},
+		{"uas login url", "https://www.linkedin.com/uas/login", "Login", "", adapters.ChallengeLogin},
+		{"authwall url", "https://www.linkedin.com/authwall?trk=gf", "Sign Up", "", adapters.ChallengeLogin},
+		{"login path", "https://www.linkedin.com/login", "LinkedIn Login", "", adapters.ChallengeLogin},
+		{"sign in phrase", "https://www.linkedin.com/feed/", "Sign in | LinkedIn", "", adapters.ChallengeLogin},
+		{"security verification", "https://www.linkedin.com/feed/", "Security Verification", "", adapters.ChallengeLogin},
+		{"quick security check", "https://www.linkedin.com/feed/", "LinkedIn", "Let's do a quick security check before continuing.", adapters.ChallengeLogin},
+		{"rate limit", "https://www.linkedin.com/feed/", "LinkedIn", "HTTP 429 Too many requests", adapters.ChallengeRateLimited},
+		{"normal feed", "https://www.linkedin.com/feed/?sortBy=date_posted", "(2) Feed | LinkedIn", "Alice Engineer posted 4h ago", adapters.ChallengeNone},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, _ := a.DetectChallenge(tc.url, tc.title, tc.body)
+			if got != tc.want {
+				t.Errorf("DetectChallenge(%q, %q, %q) = %q, want %q", tc.url, tc.title, tc.body, got, tc.want)
+			}
+		})
+	}
+
+	if js := a.DOMFallbackJS(model.Source{Kind: model.KindFollowing}); !strings.Contains(js, `[data-urn^="urn:li:activity:"]`) {
+		t.Fatalf("DOMFallbackJS missing activity data-urn selector: %s", js)
+	}
+
+	rawDOM := readFixture(t, "dom_fallback.json")
+	posts, err := a.ParseDOMFallback(model.Source{Kind: model.KindFollowing}, rawDOM)
+	if err != nil {
+		t.Fatalf("ParseDOMFallback error: %v", err)
+	}
+	if len(posts) != 1 || posts[0].Platform != model.PlatformLinkedIn || posts[0].RemoteID != "urn:li:activity:7279001001" {
+		t.Fatalf("ParseDOMFallback = %+v", posts)
+	}
+	if posts[0].PublishedAt.IsZero() {
+		t.Errorf("ParseDOMFallback relative time was not parsed")
+	}
+}

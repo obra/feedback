@@ -1,0 +1,216 @@
+{
+  "data": {
+    "feedData": {
+      "edges": [
+        {
+          "node": {
+            "text_post_app_thread": {
+              "id": "thread-1",
+              "thread_items": [
+                {
+                  "line_type": "line",
+                  "post": {
+                    "pk": "3501001001",
+                    "id": "3501001001_501",
+                    "code": "DDxPost001",
+                    "taken_at": 1765218900,
+                    "user": {
+                      "pk": "501",
+                      "username": "maya_threads",
+                      "full_name": "Maya Threads",
+                      "profile_pic_url": "https://scontent.cdninstagram.com/v/maya.jpg"
+                    },
+                    "caption": {
+                      "text": "Reading the SQLite WAL internals docs again today."
+                    },
+                    "accessibility_caption": "Diagram of SQLite WAL frame checkpointing",
+                    "image_versions2": {
+                      "candidates": [
+                        {
+                          "url": "https://scontent.cdninstagram.com/v/wal_diagram.jpg",
+                          "width": 1200,
+                          "height": 800
+                        },
+                        {
+                          "url": "https://scontent.cdninstagram.com/v/wal_diagram_small.jpg",
+                          "width": 600,
+                          "height": 400
+                        }
+                      ]
+                    },
+                    "like_count": 48,
+                    "text_post_app_info": {
+                      "direct_reply_count": 3,
+                      "repost_count": 6,
+                      "quote_count": 2,
+                      "link_preview_attachment": {
+                        "url": "https://l.threads.com/?u=https%3A%2F%2Fsqlite.org%2Fwal.html&h=AT0abc",
+                        "display_url": "sqlite.org/wal.html",
+                        "title": "Write-Ahead Logging in SQLite",
+                        "image_url": "https://sqlite.org/images/wal_preview.png"
+                      }
+                    }
+                  }
+                },
+                {
+                  "line_type": "none",
+                  "post": {
+                    "pk": "3501001002",
+                    "id": "3501001002_501",
+                    "code": "DDxPost002",
+                    "taken_at": 1765218960,
+                    "user": {
+                      "pk": "501",
+                      "username": "maya_threads",
+                      "full_name": "Maya Threads",
+                      "profile_pic_url": "https://scontent.cdninstagram.com/v/maya.jpg"
+                    },
+                    "caption": {
+                      "text": "Part 2: single-writer connection pool keeps write lock contention near zero."
+                    },
+                    "like_count": 22,
+                    "text_post_app_info": {
+                      "direct_reply_count": 1,
+                      "repost_count": 2,
+                      "quote_count": 0
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        },
+        {
+          "node": {
+            "text_post_app_thread": {
+              "id": "thread-2",
+              "thread_items": [
+                {
+                  "line_type": "none",
+                  "post": {
+                    "pk": "3501002001",
+                    "code": "DDxCarousel01",
+                    "taken_at": 1765220000,
+                    "user": {
+                      "pk": "502",
+                      "username": "leo_design",
+                      "full_name": "Leo Designer",
+                      "profile_pic_url": "https://scontent.cdninstagram.com/v/leo.jpg"
+                    },
+                    "caption": {
+                      "text": "Typography and grid comparisons for our mobile reader."
+                    },
+                    "carousel_media": [
+                      {
+                        "id": "cm-1",
+                        "media_type": 1,
+                        "accessibility_caption": "Serif body layout screenshot",
+                        "image_versions2": {
+                          "candidates": [
+                            {
+                              "url": "https://scontent.cdninstagram.com/v/slide1.png",
+                              "width": 1080,
+                              "height": 1350
+                            }
+                          ]
+                        }
+                      },
+                      {
+                        "id": "cm-2",
+                        "media_type": 2,
+                        "accessibility_caption": "Scroll animation clip",
+                        "video_versions": [
+                          {
+                            "url": "https://scontent.cdninstagram.com/v/slide2.mp4",
+                            "type": 101
+                          }
+                        ],
+                        "image_versions2": {
+                          "candidates": [
+                            {
+                              "url": "https://scontent.cdninstagram.com/v/slide2_poster.jpg",
+                              "width": 1080,
+                              "height": 1920
+                            }
+                          ]
+                        }
+                      }
+                    ],
+                    "like_count": 91,
+                    "text_post_app_info": {
+                      "direct_reply_count": 7,
+                      "repost_count": 11,
+                      "quote_count": 3,
+                      "share_info": {
+                        "quoted_post": {
+                          "pk": "3500999000",
+                          "code": "DDxQuoted00",
+                          "taken_at": 1765190000,
+                          "user": {
+                            "pk": "503",
+                            "username": "priya_type",
+                            "full_name": "Priya Type"
+                          },
+                          "caption": {
+                            "text": "Readable measure stays around 65 characters."
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        },
+        {
+          "node": {
+            "text_post_app_thread": {
+              "id": "thread-3",
+              "thread_items": [
+                {
+                  "line_type": "none",
+                  "post": {
+                    "pk": "3501003001",
+                    "code": "DDxRepostWrap",
+                    "taken_at": 1765222000,
+                    "user": {
+                      "pk": "504",
+                      "username": "nina_curates",
+                      "full_name": "Nina Curates"
+                    },
+                    "caption": null,
+                    "text_post_app_info": {
+                      "share_info": {
+                        "reposted_post": {
+                          "pk": "3500888000",
+                          "code": "DDxOrigArch",
+                          "taken_at": 1765210000,
+                          "user": {
+                            "pk": "505",
+                            "username": "owen_arch",
+                            "full_name": "Owen Architect",
+                            "profile_pic_url": "https://scontent.cdninstagram.com/v/owen.jpg"
+                          },
+                          "caption": {
+                            "text": "Keep container boundaries simple: one process supervisor, one SQLite database."
+                          },
+                          "like_count": 134,
+                          "text_post_app_info": {
+                            "direct_reply_count": 8,
+                            "repost_count": 29,
+                            "quote_count": 4
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              ]
+            }
+          }
+        }
+      ]
+    }
+  }
+}

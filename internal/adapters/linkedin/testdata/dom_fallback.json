@@ -1,0 +1,24 @@
+[
+  {
+    "remote_id": "urn:li:activity:7279001001",
+    "author_handle": "dom-author",
+    "author_name": "DOM Author",
+    "author_url": "https://www.linkedin.com/in/dom-author/",
+    "body_text": "LinkedIn DOM fallback post text",
+    "permalink": "https://www.linkedin.com/feed/update/urn:li:activity:7279001001/",
+    "published_at": "2h",
+    "media": [
+      {
+        "kind": "image",
+        "source_url": "https://media.licdn.com/dms/image/dom.jpg",
+        "alt_text": "DOM image"
+      }
+    ],
+    "outbound_urls": [
+      {
+        "raw_url": "https://example.org/li-dom",
+        "resolved_url": "https://example.org/li-dom"
+      }
+    ]
+  }
+]

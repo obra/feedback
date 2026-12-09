@@ -1,0 +1,258 @@
+{
+  "data": {
+    "data": {
+      "feedDashFeedUpdatesByFeedType": {
+        "*elements": [
+          "urn:li:fsd_update:(urn:li:activity:7271001001,FEED_DETAIL,EMPTY,DEFAULT,false)",
+          "urn:li:fsd_update:(urn:li:activity:7271002002,FEED_DETAIL,EMPTY,DEFAULT,false)",
+          "urn:li:fsd_update:(urn:li:activity:7271003003,FEED_DETAIL,EMPTY,DEFAULT,false)",
+          "urn:li:fsd_update:(urn:li:activity:7271004004,FEED_DETAIL,EMPTY,DEFAULT,false)"
+        ]
+      }
+    }
+  },
+  "included": [
+    {
+      "$type": "com.linkedin.voyager.dash.feed.Update",
+      "entityUrn": "urn:li:fsd_update:(urn:li:activity:7271001001,FEED_DETAIL,EMPTY,DEFAULT,false)",
+      "metadata": {
+        "backendUrn": "urn:li:activity:7271001001",
+        "createdAt": 1765218000000
+      },
+      "*actor": "urn:li:fsd_actor:101",
+      "*socialDetail": "urn:li:fsd_socialDetail:7271001001",
+      "commentary": {
+        "text": {
+          "text": "Lessons from moving our feed pipeline to pure-Go SQLite: https://lnkd.in/abc123"
+        }
+      },
+      "content": {
+        "articleComponent": {
+          "title": {
+            "text": "Zero-CGO SQLite Patterns"
+          },
+          "subtitle": {
+            "text": "engineering.example.com"
+          },
+          "navigationContext": {
+            "actionTarget": "https://engineering.example.com/zero-cgo-sqlite"
+          }
+        },
+        "imageComponent": {
+          "images": [
+            {
+              "accessibilityText": "Latency comparison chart",
+              "attributes": [
+                {
+                  "vectorImage": {
+                    "rootUrl": "https://media.licdn.com/dms/image/",
+                    "artifacts": [
+                      {
+                        "width": 400,
+                        "height": 225,
+                        "fileIdentifyingUrlPathSegment": "bench_small.jpg"
+                      },
+                      {
+                        "width": 1200,
+                        "height": 675,
+                        "fileIdentifyingUrlPathSegment": "bench_large.jpg"
+                      }
+                    ]
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    },
+    {
+      "$type": "com.linkedin.voyager.dash.feed.Actor",
+      "entityUrn": "urn:li:fsd_actor:101",
+      "name": {
+        "text": "Alice Engineer"
+      },
+      "subDescription": {
+        "text": "4h • "
+      },
+      "navigationContext": {
+        "actionTarget": "https://www.linkedin.com/in/alice-eng/?miniProfileUrn=urn%3Ali%3Afsd_profile%3A101"
+      },
+      "image": {
+        "attributes": [
+          {
+            "detailData": {
+              "nonEntityProfilePicture": {
+                "vectorImage": {
+                  "rootUrl": "https://media.licdn.com/dms/image/avatars/",
+                  "artifacts": [
+                    {
+                      "width": 200,
+                      "height": 200,
+                      "fileIdentifyingUrlPathSegment": "alice_200.jpg"
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        ]
+      }
+    },
+    {
+      "$type": "com.linkedin.voyager.dash.social.SocialDetail",
+      "entityUrn": "urn:li:fsd_socialDetail:7271001001",
+      "*totalSocialActivityCounts": "urn:li:fsd_socialActivityCounts:7271001001"
+    },
+    {
+      "$type": "com.linkedin.voyager.dash.social.SocialActivityCounts",
+      "entityUrn": "urn:li:fsd_socialActivityCounts:7271001001",
+      "numLikes": 42,
+      "numComments": 5,
+      "numShares": 3
+    },
+    {
+      "$type": "com.linkedin.voyager.dash.feed.Update",
+      "entityUrn": "urn:li:fsd_update:(urn:li:activity:7271002002,FEED_DETAIL,EMPTY,DEFAULT,false)",
+      "metadata": {
+        "backendUrn": "urn:li:activity:7271002002",
+        "createdAt": 1765221600000
+      },
+      "*actor": "urn:li:fsd_actor:102",
+      "*resharedUpdate": "urn:li:fsd_update:(urn:li:activity:7270999000,FEED_DETAIL,EMPTY,DEFAULT,false)"
+    },
+    {
+      "$type": "com.linkedin.voyager.dash.feed.Actor",
+      "entityUrn": "urn:li:fsd_actor:102",
+      "name": {
+        "text": "Bob Curator"
+      },
+      "navigationContext": {
+        "actionTarget": "https://www.linkedin.com/in/bob-curator/"
+      }
+    },
+    {
+      "$type": "com.linkedin.voyager.dash.feed.Update",
+      "entityUrn": "urn:li:fsd_update:(urn:li:activity:7270999000,FEED_DETAIL,EMPTY,DEFAULT,false)",
+      "metadata": {
+        "backendUrn": "urn:li:activity:7270999000",
+        "createdAt": 1765210000000
+      },
+      "*actor": "urn:li:fsd_actor:103",
+      "commentary": {
+        "text": {
+          "text": "Open-sourcing our deterministic Atom 1.0 feed renderer."
+        }
+      },
+      "content": {
+        "articleComponent": {
+          "title": {
+            "text": "Deterministic Atom Feeds"
+          },
+          "navigationContext": {
+            "actionTarget": "https://acme.example.org/deterministic-atom"
+          }
+        }
+      }
+    },
+    {
+      "$type": "com.linkedin.voyager.dash.feed.Actor",
+      "entityUrn": "urn:li:fsd_actor:103",
+      "name": {
+        "text": "Acme Engineering"
+      },
+      "navigationContext": {
+        "actionTarget": "https://www.linkedin.com/company/acme-eng/"
+      }
+    },
+    {
+      "$type": "com.linkedin.voyager.dash.feed.Update",
+      "entityUrn": "urn:li:fsd_update:(urn:li:activity:7271003003,FEED_DETAIL,EMPTY,DEFAULT,false)",
+      "metadata": {
+        "backendUrn": "urn:li:activity:7271003003",
+        "createdAt": 1765223000000
+      },
+      "*actor": "urn:li:fsd_actor:104",
+      "commentary": {
+        "text": {
+          "text": "Great breakdown of why local browser capture beats headless scraping."
+        }
+      },
+      "*resharedUpdate": "urn:li:fsd_update:(urn:li:activity:7270888000,FEED_DETAIL,EMPTY,DEFAULT,false)"
+    },
+    {
+      "$type": "com.linkedin.voyager.dash.feed.Actor",
+      "entityUrn": "urn:li:fsd_actor:104",
+      "name": {
+        "text": "Carol Lead"
+      },
+      "navigationContext": {
+        "actionTarget": "https://www.linkedin.com/in/carol-lead/"
+      }
+    },
+    {
+      "$type": "com.linkedin.voyager.dash.feed.Update",
+      "entityUrn": "urn:li:fsd_update:(urn:li:activity:7270888000,FEED_DETAIL,EMPTY,DEFAULT,false)",
+      "metadata": {
+        "backendUrn": "urn:li:activity:7270888000",
+        "createdAt": 1765200000000
+      },
+      "*actor": "urn:li:fsd_actor:105",
+      "commentary": {
+        "text": {
+          "text": "Headed desktop Chrome avoids anti-bot fingerprinting traps entirely."
+        }
+      }
+    },
+    {
+      "$type": "com.linkedin.voyager.dash.feed.Actor",
+      "entityUrn": "urn:li:fsd_actor:105",
+      "name": {
+        "text": "Dan Researcher"
+      },
+      "navigationContext": {
+        "actionTarget": "https://www.linkedin.com/in/dan-researcher/"
+      }
+    },
+    {
+      "$type": "com.linkedin.voyager.dash.feed.Update",
+      "entityUrn": "urn:li:fsd_update:(urn:li:activity:7271004004,FEED_DETAIL,EMPTY,DEFAULT,false)",
+      "updateMetadata": {
+        "urn": "urn:li:activity:7271004004"
+      },
+      "*actor": "urn:li:fsd_actor:106",
+      "commentary": {
+        "text": {
+          "text": "Quick clip showing the container health check."
+        }
+      },
+      "content": {
+        "linkedInVideoComponent": {
+          "thumbnail": {
+            "rootUrl": "https://media.licdn.com/dms/image/video/",
+            "artifacts": [
+              {
+                "width": 1280,
+                "height": 720,
+                "fileIdentifyingUrlPathSegment": "clip_poster.jpg"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "$type": "com.linkedin.voyager.dash.feed.Actor",
+      "entityUrn": "urn:li:fsd_actor:106",
+      "name": {
+        "text": "Eve Ops"
+      },
+      "subDescription": {
+        "text": "3h • Edited • 🌐"
+      },
+      "navigationContext": {
+        "actionTarget": "https://www.linkedin.com/in/eve-ops/"
+      }
+    }
+  ]
+}

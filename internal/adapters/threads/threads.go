@@ -1,0 +1,787 @@
+package threads
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/url"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/obra/feedback/internal/adapters"
+	"github.com/obra/feedback/internal/model"
+)
+
+const loginURL = "https://www.threads.com/login"
+
+var (
+	validHandleRe = regexp.MustCompile(`^[A-Za-z0-9_.]{1,50}$`)
+	postURLRe     = regexp.MustCompile(`(?i)^https?://(?:www\.)?threads\.(?:com|net)/@[^/]+/post/([^/?#]+)`)
+)
+
+// Adapter implements adapters.Adapter for Threads.
+type Adapter struct{}
+
+// New returns a new Threads platform adapter.
+func New() *Adapter {
+	return &Adapter{}
+}
+
+func (a *Adapter) Platform() string {
+	return model.PlatformThreads
+}
+
+func (a *Adapter) SourceKinds() []string {
+	return []string{
+		model.KindFollowing,
+		model.KindMentions,
+		model.KindProfile,
+		model.KindSearch,
+	}
+}
+
+func (a *Adapter) LoginURL() string {
+	return loginURL
+}
+
+func (a *Adapter) TargetURL(src model.Source) (string, error) {
+	switch src.Kind {
+	case model.KindFollowing:
+		return "https://www.threads.com/following", nil
+	case model.KindMentions:
+		return "https://www.threads.com/activity/mentions", nil
+	case model.KindProfile:
+		handle, err := parseProfileHandle(src.Target)
+		if err != nil {
+			return "", err
+		}
+		return "https://www.threads.com/@" + handle, nil
+	case model.KindSearch:
+		q := strings.TrimSpace(src.Target)
+		if q == "" {
+			return "", errors.New("threads search query cannot be empty")
+		}
+		serpType := "default"
+		sortMode := strings.ToLower(strings.TrimSpace(src.SearchSort))
+		if sortMode == "live" || sortMode == "recent" {
+			serpType = "recent"
+		}
+		return fmt.Sprintf("https://www.threads.com/search?q=%s&serp_type=%s", url.QueryEscape(q), serpType), nil
+	default:
+		return "", fmt.Errorf("unsupported threads source kind %q", src.Kind)
+	}
+}
+
+func (a *Adapter) NeedsSSRData() bool {
+	return true
+}
+
+func (a *Adapter) PreScrollJS(src model.Source) string {
+	return ""
+}
+
+func (a *Adapter) MatchResponse(reqURL, mimeType string, status int) bool {
+	if status < 200 || status >= 300 {
+		return false
+	}
+	if !strings.Contains(strings.ToLower(mimeType), "json") {
+		return false
+	}
+	u, err := url.Parse(reqURL)
+	if err != nil {
+		return false
+	}
+	if !isThreadsHost(u.Hostname()) {
+		return false
+	}
+	p := u.Path
+	return strings.Contains(p, "/graphql/query") || strings.Contains(p, "/api/graphql")
+}
+
+func (a *Adapter) ParseResponse(src model.Source, reqURL string, body []byte) (adapters.ParseResult, error) {
+	return parseJSONPayload(body)
+}
+
+func (a *Adapter) ParseSSRBlob(src model.Source, blob []byte) (adapters.ParseResult, error) {
+	return parseJSONPayload(blob)
+}
+
+func (a *Adapter) DetectChallenge(pageURL, title, bodySnippet string) (adapters.ChallengeKind, string) {
+	lowURL := strings.ToLower(pageURL)
+	combined := strings.ToLower(title + "\n" + bodySnippet)
+
+	if strings.Contains(combined, "please wait a few minutes") ||
+		strings.Contains(combined, "rate limit") ||
+		strings.Contains(combined, "too many requests") {
+		return adapters.ChallengeRateLimited, "threads rate limit detected"
+	}
+
+	if strings.Contains(lowURL, "/accounts/login") ||
+		strings.Contains(lowURL, "/challenge/") ||
+		isLoginPath(lowURL) {
+		return adapters.ChallengeLogin, "threads login or challenge redirect: " + pageURL
+	}
+
+	for _, phrase := range []string{
+		"log in to threads",
+		"log in to continue",
+		"something went wrong",
+	} {
+		if strings.Contains(combined, phrase) {
+			return adapters.ChallengeLogin, "threads challenge detected: " + phrase
+		}
+	}
+
+	return adapters.ChallengeNone, ""
+}
+
+func (a *Adapter) DOMFallbackJS(src model.Source) string {
+	return `(() => {
+  const out = [];
+  const seen = new Set();
+  const links = document.querySelectorAll('a[href*="/post/"]');
+  for (const link of links) {
+    const href = link.getAttribute("href") || "";
+    const m = href.match(/\/@([^/]+)\/post\/([^/?#]+)/);
+    if (!m) continue;
+    const code = m[2];
+    if (seen.has(code)) continue;
+    seen.add(code);
+    const card = link.closest('[data-pressable-container="true"], article, div[role="region"]') || link.parentElement;
+    if (!card) continue;
+    const permalink = "https://www.threads.com/@" + m[1] + "/post/" + code;
+    const timeEl = card.querySelector("time[datetime]");
+    const publishedAt = timeEl ? (timeEl.getAttribute("datetime") || "") : "";
+    const bodyText = (card.innerText || "").trim();
+    const media = [];
+    for (const img of card.querySelectorAll("img[src]")) {
+      if (img.width > 80 || !img.closest('a[href^="/@"]')) {
+        media.push({ kind: "image", source_url: img.src, alt_text: img.alt || "" });
+      }
+    }
+    for (const vid of card.querySelectorAll("video[poster]")) {
+      if (vid.poster) media.push({ kind: "video_poster", source_url: vid.poster });
+    }
+    const outbound = [];
+    for (const a of card.querySelectorAll('a[href^="http"]')) {
+      if (!a.href.includes("threads.com/@") && !a.href.includes("threads.net/@")) {
+        outbound.push({ raw_url: a.href, resolved_url: a.href });
+      }
+    }
+    out.push({
+      remote_id: code,
+      author_handle: m[1],
+      author_name: m[1],
+      body_text: bodyText,
+      permalink: permalink,
+      published_at: publishedAt,
+      media: media,
+      outbound_urls: outbound
+    });
+  }
+  return JSON.stringify(out);
+})()`
+}
+
+type domPost struct {
+	RemoteID         string              `json:"remote_id"`
+	AuthorHandle     string              `json:"author_handle"`
+	AuthorName       string              `json:"author_name"`
+	RepostedByHandle string              `json:"reposted_by_handle"`
+	RepostedByName   string              `json:"reposted_by_name"`
+	BodyText         string              `json:"body_text"`
+	Permalink        string              `json:"permalink"`
+	PublishedAt      string              `json:"published_at"`
+	Media            []model.MediaRef    `json:"media"`
+	OutboundURLs     []model.OutboundURL `json:"outbound_urls"`
+}
+
+func (a *Adapter) ParseDOMFallback(src model.Source, rawJSON []byte) ([]model.CapturedPost, error) {
+	trimmed := strings.TrimSpace(string(rawJSON))
+	if trimmed == "" {
+		return nil, nil
+	}
+	if strings.HasPrefix(trimmed, `"`) {
+		var unquoted string
+		if err := json.Unmarshal([]byte(trimmed), &unquoted); err == nil {
+			trimmed = strings.TrimSpace(unquoted)
+		}
+	}
+	if trimmed == "" {
+		return nil, nil
+	}
+
+	var items []domPost
+	if err := json.Unmarshal([]byte(trimmed), &items); err != nil {
+		return nil, fmt.Errorf("decode threads dom fallback: %w", err)
+	}
+
+	out := make([]model.CapturedPost, 0, len(items))
+	seen := make(map[string]struct{})
+	for _, it := range items {
+		remoteID := strings.TrimSpace(it.RemoteID)
+		if remoteID == "" {
+			if m := postURLRe.FindStringSubmatch(it.Permalink); len(m) == 2 {
+				remoteID = m[1]
+			}
+		}
+		if remoteID == "" {
+			continue
+		}
+		if _, dup := seen[remoteID]; dup {
+			continue
+		}
+		seen[remoteID] = struct{}{}
+
+		handle := strings.TrimPrefix(strings.TrimSpace(it.AuthorHandle), "@")
+		permalink := strings.TrimSpace(it.Permalink)
+		if permalink == "" && handle != "" {
+			permalink = fmt.Sprintf("https://www.threads.com/@%s/post/%s", handle, remoteID)
+		}
+		authorURL := ""
+		if handle != "" {
+			authorURL = "https://www.threads.com/@" + handle
+		}
+		authorName := strings.TrimSpace(it.AuthorName)
+		if authorName == "" {
+			authorName = handle
+		}
+		var pubAt time.Time
+		if it.PublishedAt != "" {
+			if t, err := time.Parse(time.RFC3339Nano, it.PublishedAt); err == nil {
+				pubAt = t.UTC()
+			}
+		}
+		out = append(out, model.CapturedPost{
+			Platform:         model.PlatformThreads,
+			RemoteID:         remoteID,
+			AuthorHandle:     handle,
+			AuthorName:       authorName,
+			AuthorURL:        authorURL,
+			RepostedByHandle: strings.TrimPrefix(strings.TrimSpace(it.RepostedByHandle), "@"),
+			RepostedByName:   strings.TrimSpace(it.RepostedByName),
+			BodyText:         it.BodyText,
+			Permalink:        permalink,
+			PublishedAt:      pubAt,
+			Media:            it.Media,
+			OutboundURLs:     it.OutboundURLs,
+		})
+	}
+	return out, nil
+}
+
+func parseJSONPayload(raw []byte) (adapters.ParseResult, error) {
+	trimmed := strings.TrimSpace(string(raw))
+	if trimmed == "" {
+		return adapters.ParseResult{}, nil
+	}
+
+	var root any
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return adapters.ParseResult{}, fmt.Errorf("decode threads json: %w", err)
+	}
+
+	var posts []model.CapturedPost
+	seen := make(map[string]struct{})
+	addPost := func(p model.CapturedPost, ok bool) {
+		if !ok || p.RemoteID == "" {
+			return
+		}
+		if _, dup := seen[p.RemoteID]; dup {
+			return
+		}
+		seen[p.RemoteID] = struct{}{}
+		posts = append(posts, p)
+	}
+
+	walkThreads(root, addPost)
+
+	if len(posts) == 0 {
+		if rootMap, ok := root.(map[string]any); ok {
+			if kind, reason := detectJSONChallenge(rootMap); kind != adapters.ChallengeNone {
+				return adapters.ParseResult{
+					Challenge: kind,
+					Reason:    reason,
+				}, nil
+			}
+		}
+	}
+
+	return adapters.ParseResult{Posts: posts}, nil
+}
+
+func walkThreads(v any, addPost func(model.CapturedPost, bool)) {
+	switch node := v.(type) {
+	case map[string]any:
+		if items := asSlice(node["thread_items"]); len(items) > 0 {
+			parseThreadItems(items, addPost)
+			return
+		}
+		if looksLikePost(node) {
+			p, ok := parsePostOrRepost(node)
+			if ok && p.ConversationID == "" {
+				p.ConversationID = p.RemoteID
+			}
+			addPost(p, ok)
+			return
+		}
+		keys := make([]string, 0, len(node))
+		for k := range node {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			walkThreads(node[k], addPost)
+		}
+	case []any:
+		for _, item := range node {
+			walkThreads(item, addPost)
+		}
+	}
+}
+
+func parseThreadItems(items []any, addPost func(model.CapturedPost, bool)) {
+	var parsed []model.CapturedPost
+	var isRepostItem []bool
+
+	for _, item := range items {
+		itemMap := asMap(item)
+		if itemMap == nil {
+			continue
+		}
+		postMap := asMap(itemMap["post"])
+		if postMap == nil && looksLikePost(itemMap) {
+			postMap = itemMap
+		}
+		if postMap == nil {
+			continue
+		}
+		p, ok := parsePostOrRepost(postMap)
+		if !ok {
+			continue
+		}
+		parsed = append(parsed, p)
+		isRepostItem = append(isRepostItem, p.RepostedByHandle != "")
+	}
+
+	if len(parsed) == 0 {
+		return
+	}
+
+	rootID := parsed[0].RemoteID
+	for i := range parsed {
+		if isRepostItem[i] {
+			if parsed[i].ConversationID == "" {
+				parsed[i].ConversationID = parsed[i].RemoteID
+			}
+			addPost(parsed[i], true)
+			continue
+		}
+		if parsed[i].ConversationID == "" {
+			parsed[i].ConversationID = rootID
+		}
+		if parsed[i].ThreadRootRemoteID == "" && strings.EqualFold(parsed[i].AuthorHandle, parsed[0].AuthorHandle) {
+			parsed[i].ThreadRootRemoteID = rootID
+		}
+		if i > 0 && parsed[i-1].RemoteID != "" {
+			if parsed[i].InReplyToID == "" {
+				parsed[i].InReplyToID = parsed[i-1].RemoteID
+			}
+			if parsed[i].InReplyToAuthor == "" {
+				parsed[i].InReplyToAuthor = parsed[i-1].AuthorHandle
+			}
+			parsed[i].IsReply = true
+		}
+		addPost(parsed[i], true)
+	}
+}
+
+func looksLikePost(m map[string]any) bool {
+	if firstNonEmpty(asString(m["pk"]), asString(m["code"])) == "" {
+		return false
+	}
+	user := asMap(m["user"])
+	if user == nil || strings.TrimSpace(asString(user["username"])) == "" {
+		return false
+	}
+	_, hasCap := m["caption"]
+	_, hasTPA := m["text_post_app_info"]
+	_, hasTaken := m["taken_at"]
+	return hasCap || hasTPA || hasTaken
+}
+
+func parsePostOrRepost(postMap map[string]any) (model.CapturedPost, bool) {
+	if tpa := asMap(postMap["text_post_app_info"]); tpa != nil {
+		if share := asMap(tpa["share_info"]); share != nil {
+			if rp := asMap(share["reposted_post"]); rp != nil {
+				outerUser := asMap(postMap["user"])
+				p, ok := parseSinglePost(rp)
+				if !ok {
+					return model.CapturedPost{}, false
+				}
+				if outerUser != nil {
+					p.RepostedByHandle = strings.TrimPrefix(asString(outerUser["username"]), "@")
+					p.RepostedByName = firstNonEmpty(asString(outerUser["full_name"]), p.RepostedByHandle)
+				}
+				return p, true
+			}
+		}
+	}
+	return parseSinglePost(postMap)
+}
+
+func parseSinglePost(postMap map[string]any) (model.CapturedPost, bool) {
+	pk := asString(postMap["pk"])
+	code := asString(postMap["code"])
+	remoteID := firstNonEmpty(pk, code, asString(postMap["id"]))
+	if remoteID == "" {
+		return model.CapturedPost{}, false
+	}
+
+	user := asMap(postMap["user"])
+	handle := strings.TrimPrefix(strings.TrimSpace(asString(user["username"])), "@")
+	if handle == "" {
+		return model.CapturedPost{}, false
+	}
+	name := firstNonEmpty(asString(user["full_name"]), handle)
+	avatar := asString(user["profile_pic_url"])
+	authorURL := "https://www.threads.com/@" + handle
+
+	bodyText := extractCaptionText(postMap)
+	tpa := asMap(postMap["text_post_app_info"])
+	outbound := extractOutboundURLs(tpa)
+	media := extractMedia(postMap)
+
+	var quoted *model.QuotedPost
+	if tpa != nil {
+		if share := asMap(tpa["share_info"]); share != nil {
+			if qpMap := asMap(share["quoted_post"]); qpMap != nil {
+				quoted = parseQuotedPost(qpMap)
+			}
+		}
+	}
+
+	var metrics model.PostMetrics
+	metrics.Likes = asInt(postMap["like_count"])
+	if tpa != nil {
+		metrics.Replies = asInt(tpa["direct_reply_count"])
+		metrics.Reposts = asInt(tpa["repost_count"])
+		metrics.Quotes = asInt(tpa["quote_count"])
+	}
+
+	var convID, inReplyToID, inReplyToAuthor string
+	var isReply bool
+	if tpa != nil {
+		if rootPost := asMap(tpa["root_post"]); rootPost != nil {
+			convID = firstNonEmpty(asString(rootPost["pk"]), asString(rootPost["code"]))
+		}
+		if rta := asMap(tpa["reply_to_author"]); rta != nil {
+			inReplyToAuthor = strings.TrimPrefix(asString(rta["username"]), "@")
+		}
+		if directID := asString(tpa["direct_reply_to_post_id"]); directID != "" {
+			inReplyToID = directID
+			isReply = true
+		}
+	}
+
+	postSlug := firstNonEmpty(code, remoteID)
+	permalink := fmt.Sprintf("https://www.threads.com/@%s/post/%s", handle, postSlug)
+	pubAt := parseUnixSec(postMap["taken_at"])
+	rawBytes, _ := json.Marshal(postMap)
+
+	return model.CapturedPost{
+		Platform:        model.PlatformThreads,
+		RemoteID:        remoteID,
+		ConversationID:  convID,
+		InReplyToID:     inReplyToID,
+		InReplyToAuthor: inReplyToAuthor,
+		AuthorHandle:    handle,
+		AuthorName:      name,
+		AuthorURL:       authorURL,
+		AuthorAvatarURL: avatar,
+		BodyText:        bodyText,
+		Permalink:       permalink,
+		PublishedAt:     pubAt,
+		OutboundURLs:    outbound,
+		Media:           media,
+		QuotedPost:      quoted,
+		Metrics:         metrics,
+		IsReply:         isReply,
+		RawJSON:         string(rawBytes),
+	}, true
+}
+
+func parseQuotedPost(qpMap map[string]any) *model.QuotedPost {
+	p, ok := parseSinglePost(qpMap)
+	if !ok {
+		return nil
+	}
+	var pubPtr *time.Time
+	if !p.PublishedAt.IsZero() {
+		t := p.PublishedAt
+		pubPtr = &t
+	}
+	return &model.QuotedPost{
+		RemoteID:     p.RemoteID,
+		AuthorHandle: p.AuthorHandle,
+		AuthorName:   p.AuthorName,
+		AuthorURL:    p.AuthorURL,
+		BodyText:     p.BodyText,
+		Permalink:    p.Permalink,
+		PublishedAt:  pubPtr,
+		Media:        p.Media,
+		OutboundURLs: p.OutboundURLs,
+	}
+}
+
+func extractCaptionText(postMap map[string]any) string {
+	if capMap := asMap(postMap["caption"]); capMap != nil {
+		if txt := asString(capMap["text"]); txt != "" {
+			return txt
+		}
+	}
+	if tpa := asMap(postMap["text_post_app_info"]); tpa != nil {
+		if tf := asMap(tpa["text_fragments"]); tf != nil {
+			var b strings.Builder
+			for _, f := range asSlice(tf["fragments"]) {
+				fm := asMap(f)
+				if fm != nil {
+					b.WriteString(asString(fm["plaintext"]))
+				}
+			}
+			if b.Len() > 0 {
+				return b.String()
+			}
+		}
+	}
+	return ""
+}
+
+func extractOutboundURLs(tpa map[string]any) []model.OutboundURL {
+	if tpa == nil {
+		return nil
+	}
+	var out []model.OutboundURL
+	seen := make(map[string]struct{})
+	addLink := func(rawURL, display, title string) {
+		rawURL = strings.TrimSpace(rawURL)
+		if rawURL == "" {
+			return
+		}
+		resolved := unwrapThreadsLink(rawURL)
+		if _, dup := seen[resolved]; dup {
+			return
+		}
+		seen[resolved] = struct{}{}
+		out = append(out, model.OutboundURL{
+			RawURL:      rawURL,
+			ResolvedURL: resolved,
+			DisplayURL:  strings.TrimSpace(display),
+			Title:       strings.TrimSpace(title),
+		})
+	}
+
+	if lpa := asMap(tpa["link_preview_attachment"]); lpa != nil {
+		addLink(asString(lpa["url"]), asString(lpa["display_url"]), asString(lpa["title"]))
+	}
+	if tf := asMap(tpa["text_fragments"]); tf != nil {
+		for _, f := range asSlice(tf["fragments"]) {
+			fm := asMap(f)
+			if fm == nil {
+				continue
+			}
+			if lf := asMap(fm["link_fragment"]); lf != nil {
+				addLink(asString(lf["uri"]), asString(lf["display_text"]), "")
+			}
+		}
+	}
+	return out
+}
+
+func unwrapThreadsLink(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	h := strings.ToLower(u.Hostname())
+	if h == "l.threads.com" || h == "l.threads.net" || h == "l.instagram.com" {
+		if target := strings.TrimSpace(u.Query().Get("u")); target != "" {
+			if tu, err := url.Parse(target); err == nil && (tu.Scheme == "http" || tu.Scheme == "https") {
+				return target
+			}
+		}
+	}
+	return rawURL
+}
+
+func extractMedia(postMap map[string]any) []model.MediaRef {
+	fallbackAlt := asString(postMap["accessibility_caption"])
+	if carousel := asSlice(postMap["carousel_media"]); len(carousel) > 0 {
+		var out []model.MediaRef
+		for _, item := range carousel {
+			cm := asMap(item)
+			if cm == nil {
+				continue
+			}
+			alt := firstNonEmpty(asString(cm["accessibility_caption"]), fallbackAlt)
+			if ref, ok := extractSingleMediaItem(cm, alt); ok {
+				out = append(out, ref)
+			}
+		}
+		return out
+	}
+	if ref, ok := extractSingleMediaItem(postMap, fallbackAlt); ok {
+		return []model.MediaRef{ref}
+	}
+	return nil
+}
+
+func extractSingleMediaItem(m map[string]any, alt string) (model.MediaRef, bool) {
+	iv2 := asMap(m["image_versions2"])
+	if iv2 == nil {
+		return model.MediaRef{}, false
+	}
+	candidates := asSlice(iv2["candidates"])
+	if len(candidates) == 0 {
+		return model.MediaRef{}, false
+	}
+	first := asMap(candidates[0])
+	if first == nil {
+		return model.MediaRef{}, false
+	}
+	srcURL := asString(first["url"])
+	if srcURL == "" {
+		return model.MediaRef{}, false
+	}
+	kind := "image"
+	if len(asSlice(m["video_versions"])) > 0 || asInt(m["media_type"]) == 2 {
+		kind = "video_poster"
+	}
+	return model.MediaRef{
+		Kind:      kind,
+		SourceURL: srcURL,
+		AltText:   alt,
+		Width:     asInt(first["width"]),
+		Height:    asInt(first["height"]),
+	}, true
+}
+
+func detectJSONChallenge(root map[string]any) (adapters.ChallengeKind, string) {
+	if reqLogin, _ := root["require_login"].(bool); reqLogin {
+		return adapters.ChallengeLogin, "threads require_login response"
+	}
+	if status := strings.ToLower(asString(root["status"])); status == "fail" {
+		msg := strings.ToLower(asString(root["message"]))
+		if strings.Contains(msg, "wait") || strings.Contains(msg, "rate") {
+			return adapters.ChallengeRateLimited, firstNonEmpty(asString(root["message"]), "threads rate limited")
+		}
+		if strings.Contains(msg, "login") || strings.Contains(msg, "checkpoint") {
+			return adapters.ChallengeLogin, firstNonEmpty(asString(root["message"]), "threads login required")
+		}
+	}
+	return adapters.ChallengeNone, ""
+}
+
+func parseProfileHandle(target string) (string, error) {
+	t := strings.TrimSpace(target)
+	if t == "" {
+		return "", errors.New("threads profile handle cannot be empty")
+	}
+	if strings.Contains(t, "://") {
+		u, err := url.Parse(t)
+		if err != nil || !isThreadsHost(u.Hostname()) {
+			return "", fmt.Errorf("invalid threads profile url %q", target)
+		}
+		seg := strings.Trim(u.Path, "/")
+		if idx := strings.IndexByte(seg, '/'); idx >= 0 {
+			seg = seg[:idx]
+		}
+		t = seg
+	}
+	t = strings.TrimPrefix(t, "@")
+	if !validHandleRe.MatchString(t) {
+		return "", fmt.Errorf("invalid threads profile handle %q", target)
+	}
+	return t, nil
+}
+
+func isThreadsHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	return h == "threads.com" || strings.HasSuffix(h, ".threads.com") ||
+		h == "threads.net" || strings.HasSuffix(h, ".threads.net")
+}
+
+func isLoginPath(lowURL string) bool {
+	u, err := url.Parse(lowURL)
+	if err != nil {
+		return false
+	}
+	p := strings.TrimSuffix(strings.ToLower(u.Path), "/")
+	return p == "/login"
+}
+
+func parseUnixSec(v any) time.Time {
+	sec := asInt64(v)
+	if sec <= 0 {
+		return time.Time{}
+	}
+	return time.Unix(sec, 0).UTC()
+}
+
+func asMap(v any) map[string]any {
+	m, _ := v.(map[string]any)
+	return m
+}
+
+func asSlice(v any) []any {
+	s, _ := v.([]any)
+	return s
+}
+
+func asString(v any) string {
+	switch x := v.(type) {
+	case string:
+		return x
+	case float64:
+		return strconv.FormatInt(int64(x), 10)
+	case int64:
+		return strconv.FormatInt(x, 10)
+	default:
+		return ""
+	}
+}
+
+func asInt(v any) int {
+	return int(asInt64(v))
+}
+
+func asInt64(v any) int64 {
+	switch x := v.(type) {
+	case float64:
+		return int64(x)
+	case int64:
+		return x
+	case int:
+		return int64(x)
+	case string:
+		n, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64)
+		if err == nil {
+			return n
+		}
+		return 0
+	default:
+		return 0
+	}
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if strings.TrimSpace(v) != "" {
+			return v
+		}
+	}
+	return ""
+}

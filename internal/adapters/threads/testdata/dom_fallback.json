@@ -1,0 +1,23 @@
+[
+  {
+    "remote_id": "DDxDom01",
+    "author_handle": "dom_threads",
+    "author_name": "DOM Threads",
+    "body_text": "Threads DOM fallback post body",
+    "permalink": "https://www.threads.com/@dom_threads/post/DDxDom01",
+    "published_at": "2026-12-08T22:45:00Z",
+    "media": [
+      {
+        "kind": "image",
+        "source_url": "https://scontent.cdninstagram.com/v/dom_photo.jpg",
+        "alt_text": "DOM slide"
+      }
+    ],
+    "outbound_urls": [
+      {
+        "raw_url": "https://example.org/threads-dom",
+        "resolved_url": "https://example.org/threads-dom"
+      }
+    ]
+  }
+]

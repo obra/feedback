@@ -1,0 +1,99 @@
+{
+  "require": [
+    [
+      "ScheduledServerJS",
+      "handle",
+      null,
+      [
+        {
+          "__bbox": {
+            "require": [
+              [
+                "RelayPrefetchedStreamCache",
+                "next",
+                [],
+                [
+                  "adp_BarcelonaProfileThreadsTabDirectQueryRelayPreloader_123",
+                  {
+                    "__bbox": {
+                      "complete": true,
+                      "result": {
+                        "data": {
+                          "mediaData": {
+                            "edges": [
+                              {
+                                "node": {
+                                  "thread_items": [
+                                    {
+                                      "line_type": "none",
+                                      "post": {
+                                        "pk": "3502001001",
+                                        "code": "DDxSSRVideo",
+                                        "taken_at": 1765225000,
+                                        "user": {
+                                          "pk": "601",
+                                          "username": "sam_ssr",
+                                          "full_name": "Sam SSR",
+                                          "profile_pic_url": "https://scontent.cdninstagram.com/v/sam.jpg"
+                                        },
+                                        "caption": {
+                                          "text": "Headed Chrome capture walkthrough at https://example.com/cdp-notes"
+                                        },
+                                        "accessibility_caption": "Browser capture walkthrough frame",
+                                        "video_versions": [
+                                          {
+                                            "url": "https://scontent.cdninstagram.com/v/walkthrough.mp4",
+                                            "type": 101
+                                          }
+                                        ],
+                                        "image_versions2": {
+                                          "candidates": [
+                                            {
+                                              "url": "https://scontent.cdninstagram.com/v/walkthrough_poster.jpg",
+                                              "width": 1280,
+                                              "height": 720
+                                            }
+                                          ]
+                                        },
+                                        "like_count": 77,
+                                        "text_post_app_info": {
+                                          "direct_reply_count": 5,
+                                          "repost_count": 9,
+                                          "quote_count": 1,
+                                          "text_fragments": {
+                                            "fragments": [
+                                              {
+                                                "fragment_type": "plaintext",
+                                                "plaintext": "Headed Chrome capture walkthrough at "
+                                              },
+                                              {
+                                                "fragment_type": "link",
+                                                "plaintext": "https://example.com/cdp-notes",
+                                                "link_fragment": {
+                                                  "uri": "https://l.threads.net/?u=https%3A%2F%2Fexample.com%2Fcdp-notes&h=AT1xyz",
+                                                  "display_text": "example.com/cdp-notes"
+                                                }
+                                              }
+                                            ]
+                                          }
+                                        }
+                                      }
+                                    }
+                                  ]
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                ]
+              ]
+            ]
+          }
+        }
+      ]
+    ]
+  ]
+}

@@ -1,0 +1,446 @@
+{
+  "data": {
+    "home": {
+      "home_timeline_urt": {
+        "instructions": [
+          {
+            "type": "TimelineAddEntries",
+            "entries": [
+              {
+                "entryId": "tweet-1890001",
+                "sortIndex": "1890001",
+                "content": {
+                  "entryType": "TimelineTimelineItem",
+                  "itemContent": {
+                    "itemType": "TimelineTweet",
+                    "tweet_results": {
+                      "result": {
+                        "__typename": "Tweet",
+                        "rest_id": "1890001",
+                        "core": {
+                          "user_results": {
+                            "result": {
+                              "__typename": "User",
+                              "rest_id": "101",
+                              "legacy": {
+                                "screen_name": "alice_dev",
+                                "name": "Alice Developer",
+                                "profile_image_url_https": "https://pbs.twimg.com/profile_images/101/avatar_normal.jpg"
+                              }
+                            }
+                          }
+                        },
+                        "views": {
+                          "count": "4210",
+                          "state": "EnabledWithCount"
+                        },
+                        "legacy": {
+                          "id_str": "1890001",
+                          "conversation_id_str": "1890001",
+                          "created_at": "Tue Dec 08 18:15:00 +0000 2026",
+                          "full_text": "Practical SQLite WAL tips for single-binary Go services https://t.co/art1",
+                          "reply_count": 3,
+                          "retweet_count": 12,
+                          "favorite_count": 87,
+                          "quote_count": 2,
+                          "bookmark_count": 19,
+                          "entities": {
+                            "urls": [
+                              {
+                                "url": "https://t.co/art1",
+                                "expanded_url": "https://simonwillison.net/2026/12/08/sqlite-tips/",
+                                "display_url": "simonwillison.net/2026/12/08/sql..."
+                              }
+                            ]
+                          },
+                          "extended_entities": {
+                            "media": [
+                              {
+                                "id_str": "9001",
+                                "type": "photo",
+                                "media_url_https": "https://pbs.twimg.com/media/sqlite_bench.png",
+                                "ext_alt_text": "SQLite WAL benchmark bar chart",
+                                "original_info": {
+                                  "width": 1600,
+                                  "height": 900
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "entryId": "tweet-1890002",
+                "sortIndex": "1890002",
+                "content": {
+                  "entryType": "TimelineTimelineItem",
+                  "itemContent": {
+                    "itemType": "TimelineTweet",
+                    "tweet_results": {
+                      "result": {
+                        "__typename": "TweetWithVisibilityResults",
+                        "tweet": {
+                          "__typename": "Tweet",
+                          "rest_id": "1890002",
+                          "core": {
+                            "user_results": {
+                              "result": {
+                                "__typename": "User",
+                                "rest_id": "102",
+                                "core": {
+                                  "screen_name": "elenawrites",
+                                  "name": "Elena Rostova"
+                                },
+                                "avatar": {
+                                  "image_url": "https://pbs.twimg.com/profile_images/102/elena_normal.jpg"
+                                }
+                              }
+                            }
+                          },
+                          "note_tweet": {
+                            "is_expandable": true,
+                            "note_tweet_results": {
+                              "result": {
+                                "id": "nt-1890002",
+                                "text": "Long-form engineering notes &amp; benchmarks from running pure-Go services in production for a full year. Paragraph one covers SQLite connection pooling with SetMaxOpenConns(1). Paragraph two covers why zero-CGO builds eliminate cross-compilation headaches across amd64 and arm64 hosts. Full writeup at https://t.co/long1",
+                                "entity_set": {
+                                  "urls": [
+                                    {
+                                      "url": "https://t.co/long1",
+                                      "expanded_url": "https://engineering.example.com/pure-go-sqlite-notes",
+                                      "display_url": "engineering.example.com/pure-go-sqlite..."
+                                    }
+                                  ]
+                                }
+                              }
+                            }
+                          },
+                          "views": {
+                            "count": "9800"
+                          },
+                          "legacy": {
+                            "id_str": "1890002",
+                            "conversation_id_str": "1890002",
+                            "created_at": "Tue Dec 08 19:00:00 +0000 2026",
+                            "full_text": "Long-form engineering notes &amp; benchmarks from running pure-Go services in production...",
+                            "reply_count": 14,
+                            "retweet_count": 21,
+                            "favorite_count": 155,
+                            "quote_count": 4,
+                            "bookmark_count": 42,
+                            "entities": {
+                              "urls": []
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "entryId": "tweet-1890003",
+                "sortIndex": "1890003",
+                "content": {
+                  "entryType": "TimelineTimelineItem",
+                  "itemContent": {
+                    "itemType": "TimelineTweet",
+                    "tweet_results": {
+                      "result": {
+                        "__typename": "Tweet",
+                        "rest_id": "1890003",
+                        "core": {
+                          "user_results": {
+                            "result": {
+                              "__typename": "User",
+                              "legacy": {
+                                "screen_name": "carol_sec",
+                                "name": "Carol Security",
+                                "profile_image_url_https": "https://pbs.twimg.com/profile_images/103/carol.jpg"
+                              }
+                            }
+                          }
+                        },
+                        "legacy": {
+                          "id_str": "1890003",
+                          "conversation_id_str": "1890003",
+                          "created_at": "Tue Dec 08 20:00:00 +0000 2026",
+                          "full_text": "RT @bob_systems: Always validate resolved redirect targets against private CIDR blocks...",
+                          "retweeted_status_result": {
+                            "result": {
+                              "__typename": "TweetWithVisibilityResults",
+                              "tweet": {
+                                "__typename": "Tweet",
+                                "rest_id": "1889500",
+                                "core": {
+                                  "user_results": {
+                                    "result": {
+                                      "__typename": "User",
+                                      "legacy": {
+                                        "screen_name": "bob_systems",
+                                        "name": "Bob Systems",
+                                        "profile_image_url_https": "https://pbs.twimg.com/profile_images/104/bob.jpg"
+                                      }
+                                    }
+                                  }
+                                },
+                                "views": {
+                                  "count": "15300"
+                                },
+                                "legacy": {
+                                  "id_str": "1889500",
+                                  "conversation_id_str": "1889500",
+                                  "created_at": "Tue Dec 08 16:30:00 +0000 2026",
+                                  "full_text": "Always validate resolved redirect targets against private CIDR blocks before following HTTP 302 hops: https://t.co/ssrf1",
+                                  "reply_count": 5,
+                                  "retweet_count": 44,
+                                  "favorite_count": 210,
+                                  "quote_count": 6,
+                                  "bookmark_count": 61,
+                                  "entities": {
+                                    "urls": [
+                                      {
+                                        "url": "https://t.co/ssrf1",
+                                        "expanded_url": "https://security.example.org/ssrf-redirects",
+                                        "display_url": "security.example.org/ssrf-redirects"
+                                      }
+                                    ]
+                                  }
+                                }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "entryId": "tweet-1890004",
+                "sortIndex": "1890004",
+                "content": {
+                  "entryType": "TimelineTimelineItem",
+                  "itemContent": {
+                    "itemType": "TimelineTweet",
+                    "tweet_results": {
+                      "result": {
+                        "__typename": "Tweet",
+                        "rest_id": "1890004",
+                        "core": {
+                          "user_results": {
+                            "result": {
+                              "__typename": "User",
+                              "legacy": {
+                                "screen_name": "alice_dev",
+                                "name": "Alice Developer",
+                                "profile_image_url_https": "https://pbs.twimg.com/profile_images/101/avatar_normal.jpg"
+                              }
+                            }
+                          }
+                        },
+                        "quoted_status_result": {
+                          "result": {
+                            "__typename": "TweetWithVisibilityResults",
+                            "tweet": {
+                              "__typename": "Tweet",
+                              "rest_id": "1889100",
+                              "core": {
+                                "user_results": {
+                                  "result": {
+                                    "__typename": "User",
+                                    "legacy": {
+                                      "screen_name": "dave_ai",
+                                      "name": "Dave Researcher"
+                                    }
+                                  }
+                                }
+                              },
+                              "legacy": {
+                                "id_str": "1889100",
+                                "conversation_id_str": "1889100",
+                                "created_at": "Mon Dec 07 14:00:00 +0000 2026",
+                                "full_text": "Small local models now beat 2024 cloud baselines on structured JSON extraction.",
+                                "entities": {
+                                  "urls": []
+                                }
+                              }
+                            }
+                          }
+                        },
+                        "legacy": {
+                          "id_str": "1890004",
+                          "conversation_id_str": "1890004",
+                          "created_at": "Tue Dec 08 21:10:00 +0000 2026",
+                          "full_text": "Relevant notes in https://t.co/essay1 building on Dave's point https://t.co/qt1",
+                          "quoted_status_id_str": "1889100",
+                          "quoted_status_permalink": {
+                            "url": "https://t.co/qt1",
+                            "expanded": "https://x.com/dave_ai/status/1889100",
+                            "display": "x.com/dave_ai/status/..."
+                          },
+                          "entities": {
+                            "urls": [
+                              {
+                                "url": "https://t.co/essay1",
+                                "expanded_url": "https://example.org/local-evals",
+                                "display_url": "example.org/local-evals"
+                              },
+                              {
+                                "url": "https://t.co/qt1",
+                                "expanded_url": "https://x.com/dave_ai/status/1889100",
+                                "display_url": "x.com/dave_ai/status/1889100"
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "entryId": "tweet-1890005",
+                "sortIndex": "1890005",
+                "content": {
+                  "entryType": "TimelineTimelineItem",
+                  "itemContent": {
+                    "itemType": "TimelineTweet",
+                    "tweet_results": {
+                      "result": {
+                        "__typename": "Tweet",
+                        "rest_id": "1890005",
+                        "core": {
+                          "user_results": {
+                            "result": {
+                              "__typename": "User",
+                              "legacy": {
+                                "screen_name": "alice_dev",
+                                "name": "Alice Developer",
+                                "profile_image_url_https": "https://pbs.twimg.com/profile_images/101/avatar_normal.jpg"
+                              }
+                            }
+                          }
+                        },
+                        "legacy": {
+                          "id_str": "1890005",
+                          "conversation_id_str": "1890001",
+                          "in_reply_to_status_id_str": "1890001",
+                          "in_reply_to_screen_name": "alice_dev",
+                          "created_at": "Tue Dec 08 18:16:30 +0000 2026",
+                          "full_text": "2/ Here is a short screencast showing busy_timeout under concurrent reads.",
+                          "extended_entities": {
+                            "media": [
+                              {
+                                "id_str": "9005",
+                                "type": "video",
+                                "media_url_https": "https://pbs.twimg.com/ext_tw_video_thumb/1890005/pu/img/poster.jpg",
+                                "ext_alt_text": "Demo terminal screencast",
+                                "original_info": {
+                                  "width": 1280,
+                                  "height": 720
+                                }
+                              }
+                            ]
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "entryId": "promoted-tweet-999",
+                "sortIndex": "1890006",
+                "content": {
+                  "entryType": "TimelineTimelineItem",
+                  "itemContent": {
+                    "itemType": "TimelineTweet",
+                    "promotedMetadata": {
+                      "impressionId": "ad-123"
+                    },
+                    "tweet_results": {
+                      "result": {
+                        "__typename": "Tweet",
+                        "rest_id": "999999",
+                        "core": {
+                          "user_results": {
+                            "result": {
+                              "legacy": {
+                                "screen_name": "sponsor_ad",
+                                "name": "Sponsored Ad"
+                              }
+                            }
+                          }
+                        },
+                        "legacy": {
+                          "id_str": "999999",
+                          "created_at": "Tue Dec 08 21:30:00 +0000 2026",
+                          "full_text": "Buy our SaaS dashboard today"
+                        }
+                      }
+                    }
+                  }
+                }
+              },
+              {
+                "entryId": "conversationthread-1",
+                "sortIndex": "1890007",
+                "content": {
+                  "entryType": "TimelineTimelineModule",
+                  "items": [
+                    {
+                      "entryId": "conversationthread-1-tweet-1890006",
+                      "item": {
+                        "itemContent": {
+                          "itemType": "TimelineTweet",
+                          "tweet_results": {
+                            "result": {
+                              "__typename": "Tweet",
+                              "rest_id": "1890006",
+                              "core": {
+                                "user_results": {
+                                  "result": {
+                                    "legacy": {
+                                      "screen_name": "alice_dev",
+                                      "name": "Alice Developer"
+                                    }
+                                  }
+                                }
+                              },
+                              "legacy": {
+                                "id_str": "1890006",
+                                "conversation_id_str": "1890001",
+                                "in_reply_to_status_id_str": "1890005",
+                                "in_reply_to_screen_name": "alice_dev",
+                                "created_at": "Tue Dec 08 18:17:30 +0000 2026",
+                                "full_text": "3/ And remember synchronous=NORMAL in WAL mode."
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  ]
+                }
+              },
+              {
+                "entryId": "cursor-bottom-1",
+                "sortIndex": "0",
+                "content": {
+                  "entryType": "TimelineTimelineCursor",
+                  "cursorType": "Bottom",
+                  "value": "cursor123"
+                }
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

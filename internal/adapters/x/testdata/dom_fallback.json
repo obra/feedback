@@ -1,0 +1,33 @@
+[
+  {
+    "remote_id": "1892001",
+    "author_handle": "zoe_dom",
+    "author_name": "Zoe DOM",
+    "body_text": "Fallback DOM post with image and outbound link",
+    "permalink": "https://x.com/zoe_dom/status/1892001",
+    "published_at": "2026-12-08T23:15:00Z",
+    "media": [
+      {
+        "kind": "image",
+        "source_url": "https://pbs.twimg.com/media/dom_img.jpg",
+        "alt_text": "DOM image alt"
+      }
+    ],
+    "outbound_urls": [
+      {
+        "raw_url": "https://example.net/dom-article",
+        "resolved_url": "https://example.net/dom-article"
+      }
+    ]
+  },
+  {
+    "remote_id": "1892002",
+    "author_handle": "orig_user",
+    "author_name": "Orig User",
+    "reposted_by_handle": "zoe_dom",
+    "reposted_by_name": "Zoe DOM",
+    "body_text": "Reposted from DOM fallback",
+    "permalink": "https://x.com/orig_user/status/1892002",
+    "published_at": "2026-12-08T20:00:00Z"
+  }
+]
