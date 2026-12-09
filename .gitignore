@@ -1,0 +1,8 @@
+.env
+/feedback
+/dist/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+.superpowers/

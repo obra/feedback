@@ -1,0 +1,12 @@
+.env
+.env.*
+!.env.example
+.git
+.superpowers
+/feedback
+/dist
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+docs/

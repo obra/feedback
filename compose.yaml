@@ -1,0 +1,30 @@
+services:
+  feedback:
+    build:
+      context: .
+      args:
+        FEEDBACK_COMMIT: ${FEEDBACK_COMMIT:-}
+    shm_size: "2gb"
+    ports:
+      - "0.0.0.0:${FEEDBACK_PORT:-8090}:8090"
+    environment:
+      FEEDBACK_ADDR: ${FEEDBACK_ADDR:-:8090}
+      FEEDBACK_DB_PATH: ${FEEDBACK_DB_PATH:-/data/feedback.db}
+      FEEDBACK_MEDIA_DIR: ${FEEDBACK_MEDIA_DIR:-/data/media}
+      FEEDBACK_CHROME_PROFILE_DIR: ${FEEDBACK_CHROME_PROFILE_DIR:-/data/chrome-profile}
+      FEEDBACK_PUBLIC_URL: ${FEEDBACK_PUBLIC_URL:-}
+      FEEDBACK_PASSWORD: ${FEEDBACK_PASSWORD:-}
+      FEEDBACK_PASSWORD_HASH: ${FEEDBACK_PASSWORD_HASH:-}
+      FEEDBACK_AUTH_DISABLED: ${FEEDBACK_AUTH_DISABLED:-false}
+      FEEDBACK_CHROME_CDP_URL: ${FEEDBACK_CHROME_CDP_URL:-http://127.0.0.1:9222}
+      FEEDBACK_VNC_UPSTREAM: ${FEEDBACK_VNC_UPSTREAM:-http://127.0.0.1:6080}
+      FEEDBACK_CHROME_RECYCLE_HOURS: ${FEEDBACK_CHROME_RECYCLE_HOURS:-18}
+      FEEDBACK_MEDIA_MAX_MB: ${FEEDBACK_MEDIA_MAX_MB:-2048}
+      FEEDBACK_THREAD_SETTLE_SEC: ${FEEDBACK_THREAD_SETTLE_SEC:-120}
+      FEEDBACK_NO_SUPERVISOR: ${FEEDBACK_NO_SUPERVISOR:-false}
+    volumes:
+      - feedback_data:/data
+    restart: unless-stopped
+
+volumes:
+  feedback_data:
