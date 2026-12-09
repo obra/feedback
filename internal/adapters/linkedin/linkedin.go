@@ -297,7 +297,7 @@ func (a *Adapter) DOMFallbackJS(src model.Source) string {
   }
   function cleanAuthorName(raw) {
     if (!raw) return "";
-    const s = raw.trim();
+    let s = raw.trim().replace(/^Photo\s+of\s+/i, "").trim();
     const m = s.match(/^(?:View\s+)?(.+?)(?:[\u2019']s?\s+profile\.?)$/i);
     if (m && m[1]) return m[1].trim();
     return s.split("\n")[0].replace(/\s*[\u2022\u00b7].*$/, "").trim();
@@ -501,7 +501,7 @@ func (a *Adapter) ParseDOMFallback(src model.Source, rawJSON []byte) ([]model.Ca
 		if handle == "" && it.AuthorURL != "" {
 			handle = extractSlugFromAuthorURL(it.AuthorURL)
 		}
-		authorName := firstNonEmpty(strings.TrimSpace(it.AuthorName), handle)
+		authorName := firstNonEmpty(cleanAccessibilityName(it.AuthorName), handle)
 		outbound := normalizeDOMOutbound(it.OutboundURLs)
 		var firstMediaURL, firstOutURL string
 		if len(it.Media) > 0 {
@@ -900,18 +900,20 @@ func cleanAccessibilityName(raw string) string {
 		s = strings.TrimSpace(s[len("photo of "):])
 		low = strings.ToLower(s)
 	}
-	if strings.HasPrefix(low, "view ") {
-		s = strings.TrimSpace(s[len("view "):])
-		low = strings.ToLower(s)
-	}
+	strippedProfile := false
 	for _, suffix := range []string{
 		"’s profile.", "'s profile.", "’ profile.", "' profile.",
 		"’s profile", "'s profile", "’ profile", "' profile",
 	} {
 		if strings.HasSuffix(low, suffix) {
 			s = strings.TrimSpace(s[:len(s)-len(suffix)])
+			low = strings.ToLower(s)
+			strippedProfile = true
 			break
 		}
+	}
+	if strippedProfile && strings.HasPrefix(low, "view ") {
+		s = strings.TrimSpace(s[len("view "):])
 	}
 	return strings.TrimSpace(s)
 }

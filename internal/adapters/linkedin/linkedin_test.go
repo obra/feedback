@@ -670,6 +670,24 @@ func TestLinkedInParseNotificationCards(t *testing.T) {
 		t.Errorf("possessive AuthorName = %q, want %q", possRes.Posts[0].AuthorName, "Bekah Hawrot Weigel")
 	}
 
+	// Author name cleaning preserves real company names starting with "View " while stripping profile/photo wrappers.
+	domCleanPosts, err := a.ParseDOMFallback(model.Source{Platform: model.PlatformLinkedIn, Kind: model.KindFollowing}, []byte(`[
+		{"remote_id":"urn:li:activity:9001","author_handle":"bekahhw","author_name":"Bekah Hawrot Weigel’s profile.","author_url":"https://www.linkedin.com/in/bekahhw/","body_text":"Post 1","permalink":"https://www.linkedin.com/feed/update/urn:li:activity:9001/"},
+		{"remote_id":"urn:li:activity:9002","author_handle":"briane","author_name":"View Brian Elliott’s profile","author_url":"https://www.linkedin.com/in/briane/","body_text":"Post 2","permalink":"https://www.linkedin.com/feed/update/urn:li:activity:9002/"},
+		{"remote_id":"urn:li:activity:9003","author_handle":"bob","author_name":"Photo of Bob Smith","author_url":"https://www.linkedin.com/in/bob/","body_text":"Post 3","permalink":"https://www.linkedin.com/feed/update/urn:li:activity:9003/"},
+		{"remote_id":"urn:li:activity:9004","author_handle":"alice","author_name":"Photo of Alice Engineer’s profile.","author_url":"https://www.linkedin.com/in/alice/","body_text":"Post 4","permalink":"https://www.linkedin.com/feed/update/urn:li:activity:9004/"},
+		{"remote_id":"urn:li:activity:9005","author_handle":"view-inc","author_name":"View Inc.","author_url":"https://www.linkedin.com/company/view-inc/","body_text":"Post 5","permalink":"https://www.linkedin.com/feed/update/urn:li:activity:9005/"}
+	]`))
+	if err != nil || len(domCleanPosts) != 5 {
+		t.Fatalf("ParseDOMFallback author cleaning = (%+v, %v)", domCleanPosts, err)
+	}
+	wantNames := []string{"Bekah Hawrot Weigel", "Brian Elliott", "Bob Smith", "Alice Engineer", "View Inc."}
+	for i, want := range wantNames {
+		if domCleanPosts[i].AuthorName != want {
+			t.Errorf("domCleanPosts[%d].AuthorName = %q, want %q", i, domCleanPosts[i].AuthorName, want)
+		}
+	}
+
 	// Non-mentions sources (like LinkedIn Recent feed) must ignore navbar notification cards
 	// so LinkedIn's background bell fetch never hijacks feed capture or blocks SDUI DOM capture.
 	followingSrc := model.Source{Platform: model.PlatformLinkedIn, Kind: model.KindFollowing}
