@@ -2078,3 +2078,39 @@ func TestSourcesManifestEndpoint(t *testing.T) {
 		t.Fatalf("expected empty sources array, got %s", recEmpty.Body.String())
 	}
 }
+
+func TestDashboardCopyConnectionURLButton(t *testing.T) {
+	env := newTestEnv(t)
+	cookie := setupAndLogin(t, env)
+
+	recDash := doJSONReq(t, env.handler, http.MethodGet, "http://localhost:8090/", nil, cookie)
+	if recDash.Code != http.StatusOK {
+		t.Fatalf("GET / = %d, want 200", recDash.Code)
+	}
+	dashBody := recDash.Body.String()
+	for _, want := range []string{`id="copy-connection-url"`, `Copy Connection URL`} {
+		if !strings.Contains(dashBody, want) {
+			t.Errorf("GET / missing %q", want)
+		}
+	}
+	if strings.Contains(dashBody, "—") {
+		t.Fatalf("GET / contains forbidden emdash")
+	}
+
+	recJS := doJSONReq(t, env.handler, http.MethodGet, "http://localhost:8090/static/app.js", nil, cookie)
+	if recJS.Code != http.StatusOK {
+		t.Fatalf("GET /static/app.js = %d, want 200", recJS.Code)
+	}
+	jsBody := recJS.Body.String()
+	for _, want := range []string{
+		`document.getElementById("copy-connection-url")`,
+		`/sources.json`,
+	} {
+		if !strings.Contains(jsBody, want) {
+			t.Errorf("GET /static/app.js missing %q", want)
+		}
+	}
+	if strings.Contains(jsBody, "—") {
+		t.Fatalf("GET /static/app.js contains forbidden emdash")
+	}
+}

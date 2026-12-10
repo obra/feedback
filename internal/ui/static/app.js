@@ -262,6 +262,7 @@
     const noticeEl = document.getElementById("dash-notice");
     const platformGrid = document.getElementById("platform-grid");
     const sourcesBody = document.getElementById("sources-body");
+    const copyConnectionUrlBtn = document.getElementById("copy-connection-url");
     const opmlLink = document.getElementById("opml-link");
     const copyAllAtomBtn = document.getElementById("copy-all-atom");
     const copyStatusAtomBtn = document.getElementById("copy-status-atom");
@@ -606,6 +607,14 @@
         }
         showNotice(noticeEl, err.message, "err");
       }
+    }
+
+    if (copyConnectionUrlBtn) {
+      copyConnectionUrlBtn.addEventListener("click", function () {
+        if (!currentStatus) return;
+        const url = baseFeedURL() + "/feeds/" + encodeURIComponent(currentStatus.feed_token) + "/sources.json";
+        copyText(url, copyConnectionUrlBtn);
+      });
     }
 
     copyAllAtomBtn.addEventListener("click", function () {

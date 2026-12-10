@@ -11,10 +11,11 @@
     <section class="section panel subscribe-bar">
       <div class="subscribe-copy">
         <h1>Subscribe in your feed reader</h1>
-        <p>Import the OPML bundle for all sources and status alerts, or copy individual Atom and JSON Feed URLs below.</p>
+        <p>Copy the connection URL to link all enabled sources, import the OPML bundle, or copy individual Atom and JSON Feed URLs below.</p>
       </div>
       <div class="btn-row">
-        <a id="opml-link" class="btn btn-primary" href="#" download="feedback.opml">Download OPML</a>
+        <button id="copy-connection-url" type="button" class="btn btn-primary">Copy Connection URL</button>
+        <a id="opml-link" class="btn" href="#" download="feedback.opml">Download OPML</a>
         <button id="copy-all-atom" type="button" class="btn">Copy All Feeds Atom</button>
         <a class="btn" href="/previews?scope=all">Preview All</a>
         <button id="copy-status-atom" type="button" class="btn">Copy Status Alert Feed</button>
