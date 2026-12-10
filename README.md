@@ -39,12 +39,15 @@ Set in `.env`:
 FEEDBACK_PUBLIC_URL=https://<your-host>.<your-tailnet>.ts.net:8444
 ```
 
-Then restart Feedback (`docker compose up -d`). If subscribing from Edition on the same tailnet/host, set `EDITION_ALLOW_PRIVATE_FEEDS=true` in Edition's `.env`.
+Then restart Feedback (`docker compose up -d`) and use **Copy Connection URL** on the Dashboard (`/feeds/<token>/sources.json`).
+
+If your feed reader runs in Docker on the **same Linux host** behind `tailscale serve` (such as [Edition](https://github.com/obra/edition)), set `EDITION_ALLOW_PRIVATE_FEEDS=true` in Edition's `.env` and add a local `compose.override.yaml` in Edition (`network_mode: host` and `ports: !reset []`). Because `tailscaled` binds Serve ports specifically to `tailscale0`, default Docker bridge containers on the same Linux host get `connection refused` when dialing the host's own `https://<your-host>.<your-tailnet>.ts.net:8444` port; separate hosts and `0.0.0.0:443` reverse proxies (Caddy, Nginx) need no override.
 
 ## Feed URLs
 
 Replace `<token>` with your instance feed token shown on the Dashboard:
 
+- `/feeds/<token>/sources.json` (JSON manifest of all enabled sources for one-step reader connection)
 - `/feeds/<token>/all.opml` (OPML 2.0 subscription bundle including status alerts)
 - `/feeds/<token>/status.atom` and `.json` (session expiry and health alerts)
 - `/feeds/<token>/all.atom` and `.json` (all enabled sources combined)
